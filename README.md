@@ -166,7 +166,7 @@ MControlProgram stands between the two:
   decision is in the plugin's call log. It only ever picks `allow_once` or `reject_once`, so the agent
   never caches a grant past the rules. An ask still open after *approval wait* is rejected for that tool
   call. Once you approve it, the agent's identical retry goes through.
-- A permission request's tool call is often only a reference (devin sends just its `toolCallId`); its
+- A permission request's tool call is often only a reference (some agents send just its `toolCallId`); its
   kind, title and input come from the `tool_call` the agent announced on the stream before it, so the
   rules see `execute`, not `other`.
 - Each ask is announced on the prompt stream as a `_mcontrolprogram/approval` notification

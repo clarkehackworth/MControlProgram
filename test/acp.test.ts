@@ -16,12 +16,12 @@ const workdir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'acp-work-
 const actions = plugin.globalActions!;
 const { approvals, ApprovalError } = await import('../src/core/approvals.js');
 const agents = [
-  { name: 'devin', command: process.execPath, args: fixture, cwd: workdir, env: 'FAKE_KEY=from-mcp', denyModes: 'bypassPermissions', gateway: true },
-  { name: 'devc', command: process.execPath, args: fixture, cwd: workdir, clientApprovals: true, approvalWaitSec: 5 },
+  { name: 'agent', command: process.execPath, args: fixture, cwd: workdir, env: 'FAKE_KEY=from-mcp', denyModes: 'bypassPermissions', gateway: true },
+  { name: 'agentc', command: process.execPath, args: fixture, cwd: workdir, clientApprovals: true, approvalWaitSec: 5 },
 ];
 
 const asks: any[] = [];
-const inst = await plugin.create({ instanceId: 'i', instanceName: 'acp', serverId: 's', config: { agents: ['devin', 'devc'], idleDisconnectSec: 0 }, pluginConfig: { agents, requestTimeoutMs: 10_000 }, global: () => GLOBAL_DEFAULTS, log: new ScopedLogger({ category: 'test' }), dep: () => undefined, serverUrl: () => 'http://gw' } as any);
+const inst = await plugin.create({ instanceId: 'i', instanceName: 'acp', serverId: 's', config: { agents: ['agent', 'agentc'], idleDisconnectSec: 0 }, pluginConfig: { agents, requestTimeoutMs: 10_000 }, global: () => GLOBAL_DEFAULTS, log: new ScopedLogger({ category: 'test' }), dep: () => undefined, serverUrl: () => 'http://gw' } as any);
 inst.start?.();
 const srv = http.createServer((req, res) => {
   req.url = req.url!.replace(/^\/plugins\/acp/, '');
@@ -38,7 +38,7 @@ const srv = http.createServer((req, res) => {
   });
 });
 await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
-const url = `http://127.0.0.1:${(srv.address() as any).port}/plugins/acp/devin`;
+const url = `http://127.0.0.1:${(srv.address() as any).port}/plugins/acp/agent`;
 after(() => { inst.stop?.(); srv.close(); });
 
 let conn = '';
@@ -51,7 +51,7 @@ const rpc = async (method: string, params: any, token = 'a', id: number | undefi
 
 test('auth and routing', async () => {
   assert.equal((await rpc('initialize', {}, 'nope')).status, 401);
-  assert.equal((await fetch(url.replace('devin', 'other'), { method: 'POST', headers: { authorization: 'Bearer a' }, body: '{}' })).status, 404);
+  assert.equal((await fetch(url.replace('agent', 'other'), { method: 'POST', headers: { authorization: 'Bearer a' }, body: '{}' })).status, 404);
   assert.equal((await rpc('session/new', {})).status, 400); // initialize first
 });
 
@@ -92,13 +92,13 @@ test('prompt: updates streamed, permissions answered by the rules (once-options 
   assert.deepEqual(lines.at(-1).result.permission, { outcome: 'selected', optionId: 'yes' });
   assert.equal(asks.length, 1);
   assert.equal(asks[0].feature, 'acp_tool');
-  assert.deepEqual([asks[0].subject.upstream, asks[0].subject.tool], ['devin', 'execute']);
+  assert.deepEqual([asks[0].subject.upstream, asks[0].subject.tool], ['agent', 'execute']);
   assert.equal(asks[0].channel.elicit, undefined, 'client approvals off: no client prompt');
   const notes = lines.filter((l) => l.method === '_mcontrolprogram/approval').map((l) => l.params);
   assert.deepEqual(notes.map((n) => [n.status, n.channel, n.toolCallId]), [['pending', 'approvals', 't1'], ['approved', undefined, 't1']]);
   assert.equal(lines.some((l) => l.method === 'session/request_permission'), false, 'the client never sees the request');
 
-  await actions.set_tool_rule!.run({ upstream: 'devin', tool: 'delete', action: 'deny' }, {} as any);
+  await actions.set_tool_rule!.run({ upstream: 'agent', tool: 'delete', action: 'deny' }, {} as any);
   ({ lines } = await rpc('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text: 'delete' }] }));
   assert.deepEqual(lines.at(-1).result.permission, { outcome: 'selected', optionId: 'no' });
 
@@ -109,12 +109,12 @@ test('prompt: updates streamed, permissions answered by the rules (once-options 
   const log = (await actions.calls!.run({}, {} as any) as any).rows;
   assert.deepEqual(log.map((r: any) => [r.tool, r.blocked ? 'blocked' : 'ok']), [['delete', 'blocked'], ['delete', 'blocked'], ['execute', 'ok'], ['read', 'ok']]);
   assert.equal(JSON.parse(log[0].args).rawInput.command, 'delete', 'the log has the announced tool call');
-  const kinds = (await actions.tool_rules!.run({}, { config: { agents } } as any) as any).tools.filter((t: any) => t.upstream === 'devin').map((t: any) => t.tool);
+  const kinds = (await actions.tool_rules!.run({}, { config: { agents } } as any) as any).tools.filter((t: any) => t.upstream === 'agent').map((t: any) => t.tool);
   assert.ok(kinds.includes('execute') && kinds.includes('switch_mode'));
 });
 
 test('client approvals: the agent\'s request goes to the client (once-options only), its POSTed response decides', async () => {
-  const curl = url.replace(/devin$/, 'devc');
+  const curl = url.replace(/agent$/, 'agentc');
   const h = (cid?: string) => ({ authorization: 'Bearer a', ...(cid ? { 'acp-connection': cid } : {}) });
   const init = await fetch(curl, { method: 'POST', headers: h(), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) });
   const cid = init.headers.get('acp-connection')!; await init.text();
@@ -142,7 +142,7 @@ test('client approvals: the agent\'s request goes to the client (once-options on
   assert.equal(req.params.toolCall.title, 'do execute');
   assert.deepEqual(seen.at(-1).result.permission, { outcome: 'selected', optionId: 'yes' });
   assert.deepEqual(seen.filter((m) => m.method === '_mcontrolprogram/approval').map((m) => [m.params.status, m.params.channel]), [['pending', 'client'], ['approved', undefined]]);
-  assert.match(approvals.list('decided').find((a) => a.summary === 'devc: do execute')!.decided_by!, /via client/);
+  assert.match(approvals.list('decided').find((a) => a.summary === 'agentc: do execute')!.decided_by!, /via client/);
 
   seen = await turn('ref:execute', 'yes');
   const fwd = seen.find((m) => m.method === 'session/request_permission');
@@ -164,7 +164,7 @@ test('notifications get 202; DELETE stops the agent', async () => {
 });
 
 test('test_agent action', async () => {
-  const r: any = await actions.test_agent!.run({ name: 'devin' }, { config: { agents } } as any);
+  const r: any = await actions.test_agent!.run({ name: 'agent' }, { config: { agents } } as any);
   assert.equal(r.ok, true);
-  await assert.rejects(actions.test_agent!.run({ name: 'devin' }, { config: { agents: [{ ...agents[0], cwd: '/nonexistent' }] } } as any), /not an existing absolute directory/);
+  await assert.rejects(actions.test_agent!.run({ name: 'agent' }, { config: { agents: [{ ...agents[0], cwd: '/nonexistent' }] } } as any), /not an existing absolute directory/);
 });
