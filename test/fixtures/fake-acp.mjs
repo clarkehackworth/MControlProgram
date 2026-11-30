@@ -1,0 +1,20 @@
+// Minimal ACP agent on stdio for the acp plugin tests. session/prompt with text "<kind>" asks permission for that kind.
+import readline from 'node:readline';
+const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+const waiting = new Map();
+readline.createInterface({ input: process.stdin }).on('line', async (l) => {
+  const m = JSON.parse(l);
+  if (!m.method) { waiting.get(m.id)?.(m); return; }
+  const p = m.params ?? {};
+  if (m.method === 'initialize') return out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } }, authMethods: [{ id: 'login', name: 'Login' }], seen: p, cwd: process.cwd(), env: process.env.FAKE_KEY } });
+  if (m.method === 'session/new') return out({ id: m.id, result: { sessionId: 's1', seen: p } });
+  if (m.method === 'session/set_mode') return out({ id: m.id, result: {} });
+  if (m.method === 'session/prompt') {
+    out({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working' } } } });
+    const kind = p.prompt[0].text;
+    const r = await new Promise((res) => { waiting.set('perm', res); out({ id: 'perm', method: 'session/request_permission', params: { sessionId: p.sessionId, toolCall: { toolCallId: 't1', title: `do ${kind}`, kind }, options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }] } }); });
+    const fs = await new Promise((res) => { waiting.set('fs', res); out({ id: 'fs', method: 'fs/read_text_file', params: { sessionId: p.sessionId, path: '/etc/passwd' } }); });
+    return out({ id: m.id, result: { stopReason: 'end_turn', permission: r.result.outcome, fsError: fs.error?.code } });
+  }
+  out({ id: m.id, error: { code: -32601, message: 'nope' } });
+});

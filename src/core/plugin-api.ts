@@ -144,6 +144,8 @@ export interface PluginContext {
 export interface HttpContext {
   /** Like `ToolCallContext.ask`, for a request from `principal`; `tool` labels it on the Approvals page. */
   ask(principal: string, tool: string, spec: AskSpec, signal?: AbortSignal): Promise<string>;
+  /** The principal of the request's `Authorization` header under this MCP server's auth (bearer tokens / OAuth), or undefined if it is not valid. */
+  principal(req: IncomingMessage): Promise<string | undefined>;
 }
 
 export interface PluginInstance {

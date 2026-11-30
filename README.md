@@ -68,7 +68,8 @@ BrowserPaw has its own URL access rules (allow, ask or deny by default), pushed 
   `ssh` (exec, persistent shells, SFTP, per-host and global command allow/deny, command log),
   `web` (HTTP requests, page-to-text, global and per-instance URL allow/deny, private-network
   blocking, server-side credential injection, isolated cookie jars, request log),
-  `mcp` (proxy other MCP servers with per-tool allow/ask/deny), `browserpaw` (agent-driven
+  `mcp` (proxy other MCP servers with per-tool allow/ask/deny), `acp` (proxy local ACP agents such as
+  devin, with allow/ask/deny per tool-call kind), `browserpaw` (agent-driven
   Chromium profiles on SSH, native or manual hosts, with a managed URL policy and per-agent request
   log), `git` (agents push and submit patches from clones on a git host to any git server, and open
   PRs on GitHub/GitLab/Gitea/Forgejo; they can also drive the host's clone: pull, switch, merge / rebase,
@@ -140,6 +141,38 @@ log of every proxied call. Upstream input schemas and annotations pass through u
 "approve tools that are not read-only" works on proxied tools too. For OAuth upstreams, run **Authorize (OAuth)** in the plugin
 config and open the link; set `MCONTROLPROGRAM_PUBLIC_URL` if the authorization server must redirect to a
 public address.
+
+## Proxying ACP agents
+
+The `acp` plugin (needs `mcp`) runs local [Agent Client Protocol](https://agentclientprotocol.com) agents
+(`devin` and other agents that speak ACP on stdio) so ACP clients, such as a Hermes plugin in a
+sandbox, can drive them over the MCP server's own port. Each agent is a command, arguments, an
+environment (API keys stay in MControlProgram) and a **working directory**. The agent runs in that
+directory, and every session is pinned to it whatever `cwd` the client sends.
+
+The client posts the JSON-RPC messages it would send over stdio, using the server's bearer token:
+
+```
+POST <server url>/plugins/<instance>/<agent>   initialize → response header Acp-Connection: <id>
+POST … with Acp-Connection: <id>              a request → NDJSON: agent notifications (session/update …), then its response
+                                              a notification (session/cancel) → 202
+DELETE … with Acp-Connection: <id>            stop the agent process
+```
+
+MControlProgram stands between the two:
+- It answers every `session/request_permission` itself, from per-agent rules on the ACP tool-call
+  *kinds* (`read`, `edit`, `delete`, `move`, `search`, `execute`, `fetch`, `think`, `switch_mode`, `other`;
+  the read-only policy allows `read`/`search`/`fetch`/`think`). Asks go to the Approvals page, and every
+  decision is in the plugin's call log. It only ever picks `allow_once` or `reject_once`, so the agent
+  never caches a grant past the rules. An ask still open after *approval wait* is rejected for that tool
+  call. Once you approve it, the agent's identical retry goes through.
+- It hides the client's file system and terminal capabilities and the agent's auth methods.
+- It replaces the client's MCP server list with this MControlProgram server, using the client's token
+  (or with none). Clients cannot switch a session to a mode listed under **Blocked modes**.
+
+Permission requests are advisory: the agent decides what to ask about. Block the modes in which it
+stops asking (for example `bypassPermissions`). Treat the working directory as everything the agent can
+change, and run it as a user with access to nothing else.
 
 ## Human approval: allow, ask, deny
 

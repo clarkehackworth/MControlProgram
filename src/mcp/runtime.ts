@@ -6,7 +6,7 @@ import { guard } from '../core/http-guard.js';
 import { z } from 'zod';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cookieParser from 'cookie-parser';
-import type { Server as HttpServer } from 'node:http';
+import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { McpServer, type RegisteredTool, type RegisteredResource } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -150,32 +150,37 @@ export class RunningServer {
       if (!gate.ok) throw new ApprovalError(gate.status, gate.message);
       return gate.by;
     };
-    Promise.resolve(li.instance.http!(req, res, { ask })).catch(next);
+    const principal = async (r: IncomingMessage) => { const a = await this.authenticate(r.headers.authorization); return typeof a === 'string' ? undefined : String(a.extra?.principal ?? a.clientId); };
+    Promise.resolve(li.instance.http!(req, res, { ask, principal })).catch(next);
   }
 
   // ---------- auth ----------
 
+  /** The caller's identity from its bearer token, or why it was refused. */
+  private async authenticate(header?: string): Promise<AuthInfo | string> {
+    const mode = this.record.auth_mode;
+    if (mode === 'none') return { token: '', clientId: 'anonymous', scopes: [], extra: { principal: 'anonymous' } } satisfies AuthInfo;
+    const m = /^Bearer\s+(.+)$/i.exec(header ?? '');
+    if (!m) return 'missing bearer token';
+    const token = m[1]!;
+    if (mode === 'bearer' || mode === 'both') {
+      const t = bearerTokens.verify(this.record.id, token);
+      if (t) return { token, clientId: t.id, scopes: [], extra: { principal: `token:${t.name}` } } satisfies AuthInfo;
+    }
+    if (this.oauth) {
+      try { return await this.oauth.verifyAccessToken(token); }
+      catch (e) { return (e as Error).message; }
+    }
+    return 'invalid token';
+  }
+
   private authMiddleware() {
     return async (req: Request, res: Response, next: NextFunction) => {
-      const mode = this.record.auth_mode;
-      if (mode === 'none') { (req as any).auth = { token: '', clientId: 'anonymous', scopes: [], extra: { principal: 'anonymous' } } satisfies AuthInfo; return next(); }
-      const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '');
-      const fail = (desc: string) => {
-        const parts = [`Bearer realm="mcontrolprogram"`, `error="invalid_token"`, `error_description="${desc}"`];
-        if (this.oauth) parts.push(`resource_metadata="${this.publicUrl}/.well-known/oauth-protected-resource/mcp"`);
-        res.set('WWW-Authenticate', parts.join(', ')).status(401).json({ error: 'invalid_token', error_description: desc });
-      };
-      if (!m) return fail('missing bearer token');
-      const token = m[1]!;
-      if (mode === 'bearer' || mode === 'both') {
-        const t = bearerTokens.verify(this.record.id, token);
-        if (t) { (req as any).auth = { token, clientId: t.id, scopes: [], extra: { principal: `token:${t.name}` } } satisfies AuthInfo; return next(); }
-      }
-      if (this.oauth) {
-        try { (req as any).auth = await this.oauth.verifyAccessToken(token); return next(); }
-        catch (e) { return fail((e as Error).message); }
-      }
-      return fail('invalid token');
+      const a = await this.authenticate(req.headers.authorization);
+      if (typeof a !== 'string') { (req as any).auth = a; return next(); }
+      const parts = [`Bearer realm="mcontrolprogram"`, `error="invalid_token"`, `error_description="${a}"`];
+      if (this.oauth) parts.push(`resource_metadata="${this.publicUrl}/.well-known/oauth-protected-resource/mcp"`);
+      res.set('WWW-Authenticate', parts.join(', ')).status(401).json({ error: 'invalid_token', error_description: a });
     };
   }
 
