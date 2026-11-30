@@ -157,7 +157,13 @@ POST <server url>/plugins/<instance>/<agent>   initialize → response header Ac
 POST … with Acp-Connection: <id>              a request → NDJSON: agent notifications (session/update …), then its response
                                               a notification (session/cancel) → 202
 DELETE … with Acp-Connection: <id>            stop the agent process
+GET … with Acp-Connection: <id>               NDJSON: what the agent sends while no request is open
 ```
+
+Some agents keep talking after a request returns (some answer `session/prompt` first and stream
+their reply afterwards). Those messages go to an open request's stream, else to the connection's GET
+listener, else they are buffered for the next one. The GET stream also carries a
+`_mcontrolprogram/heartbeat` notification every 2 s, so a client waiting for something can re-check.
 
 MControlProgram stands between the two:
 - It answers every `session/request_permission` itself, from per-agent rules on the ACP tool-call
@@ -178,7 +184,14 @@ MControlProgram stands between the two:
   reject-once options), and the client POSTs the JSON-RPC response on the same connection (→ 202).
   Whichever answers first, the client or the Approvals page, decides; the decision is logged as
   `<principal> via client`. If the page decides first the client gets `$/cancel_request`.
-- It hides the client's file system and terminal capabilities and the agent's auth methods.
+- It hides the client's file system and terminal capabilities and the agent's auth methods, unless the
+  agent has **Client files and terminal** on: then the client's `fs` / `terminal` capabilities reach the
+  agent, and its `fs/*` and `terminal/*` requests are relayed to the client on the prompt stream (with
+  `mcp-…` ids, answered by POSTing the response, like permission prompts). An agent that uses them reads,
+  writes and runs commands on the client's machine instead of its own. Tools it still runs itself (e.g.
+  grep, glob) need deny rules in the agent's own config. Permission requests still go through the rules.
+  Session results carry the pinned directory as `_meta["mcontrolprogram/cwd"]`, so the client can map the
+  agent's paths under it to its own.
 - It replaces the client's MCP server list with this MControlProgram server, using the client's token
   (or with none). Clients cannot switch a session to a mode listed under **Blocked modes**.
 

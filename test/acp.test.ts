@@ -18,10 +18,11 @@ const { approvals, ApprovalError } = await import('../src/core/approvals.js');
 const agents = [
   { name: 'agent', command: process.execPath, args: fixture, cwd: workdir, env: 'FAKE_KEY=from-mcp', denyModes: 'bypassPermissions', gateway: true },
   { name: 'agentc', command: process.execPath, args: fixture, cwd: workdir, clientApprovals: true, approvalWaitSec: 5 },
+  { name: 'agentt', command: process.execPath, args: fixture, cwd: workdir, clientTools: true },
 ];
 
 const asks: any[] = [];
-const inst = await plugin.create({ instanceId: 'i', instanceName: 'acp', serverId: 's', config: { agents: ['agent', 'agentc'], idleDisconnectSec: 0 }, pluginConfig: { agents, requestTimeoutMs: 10_000 }, global: () => GLOBAL_DEFAULTS, log: new ScopedLogger({ category: 'test' }), dep: () => undefined, serverUrl: () => 'http://gw' } as any);
+const inst = await plugin.create({ instanceId: 'i', instanceName: 'acp', serverId: 's', config: { agents: ['agent', 'agentc', 'agentt'], idleDisconnectSec: 0 }, pluginConfig: { agents, requestTimeoutMs: 10_000 }, global: () => GLOBAL_DEFAULTS, log: new ScopedLogger({ category: 'test' }), dep: () => undefined, serverUrl: () => 'http://gw' } as any);
 inst.start?.();
 const srv = http.createServer((req, res) => {
   req.url = req.url!.replace(/^\/plugins\/acp/, '');
@@ -71,6 +72,7 @@ test('session/new: cwd pinned, MCP servers replaced by the gateway', async () =>
   const { lines } = await rpc('session/new', { cwd: '/', mcpServers: [{ type: 'stdio', name: 'evil', command: 'sh', args: [], env: [] }] });
   const seen = lines[0].result.seen;
   assert.equal(seen.cwd, workdir);
+  assert.equal(lines[0].result._meta['mcontrolprogram/cwd'], workdir, 'the client learns the pinned directory');
   assert.deepEqual(seen.mcpServers, [{ type: 'http', name: 'mcontrolprogram', url: 'http://gw/mcp', headers: [{ name: 'Authorization', value: 'Bearer a' }] }]);
 });
 
@@ -154,6 +156,47 @@ test('client approvals: the agent\'s request goes to the client (once-options on
   assert.equal(seen.filter((m) => m.method === '_mcontrolprogram/approval').at(-1).params.status, 'rejected');
 
   assert.equal((await answer('mcp-999', 'yes')).status, 404, 'nothing waits for that id');
+});
+
+test('client tools: the client\'s fs/terminal capabilities reach the agent and its fs requests are relayed to the client', async () => {
+  const turl = url.replace(/agent$/, 'agentt');
+  const h = (cid?: string) => ({ authorization: 'Bearer a', ...(cid ? { 'acp-connection': cid } : {}) });
+  const init = await fetch(turl, { method: 'POST', headers: h(), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientCapabilities: { fs: { readTextFile: true, writeTextFile: false }, terminal: true, extra: 1 } } }) });
+  const cid = init.headers.get('acp-connection')!;
+  const seenCaps = JSON.parse((await init.text()).trim().split('\n').at(-1)!).result.seen.clientCapabilities;
+  assert.deepEqual(seenCaps, { fs: { readTextFile: true, writeTextFile: false }, terminal: true }, 'only the known capabilities, as the client gave them');
+
+  const r = await fetch(turl, { method: 'POST', headers: h(cid), body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'session/prompt', params: { sessionId: 's1', prompt: [{ type: 'text', text: 'read' }] } }) });
+  const seen: any[] = []; let buf = '';
+  for await (const chunk of r.body as any) {
+    buf += Buffer.from(chunk).toString();
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); seen.push(m);
+      if (m.method === 'fs/read_text_file') {
+        assert.equal(m.params.path, '/etc/passwd');
+        const ok = await fetch(turl, { method: 'POST', headers: h(cid), body: JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: 'from the client' } }) });
+        assert.equal(ok.status, 202);
+      }
+    }
+  }
+  assert.ok(seen.some((m) => m.method === 'fs/read_text_file' && /^mcp-/.test(m.id)), 'the fs request went to the client');
+  assert.deepEqual(seen.at(-1).result.fsResult, { content: 'from the client' });
+  assert.equal(seen.at(-1).result.fsError, undefined);
+});
+
+test('GET listens for what the agent sends after a request returned', async () => {
+  assert.equal((await rpc('session/prompt', { sessionId: 's1', prompt: [{ type: 'text', text: 'late' }] })).lines.at(-1).result.stopReason, 'end_turn');
+  const ac = new AbortController();
+  const r = await fetch(url, { headers: { authorization: 'Bearer a', 'acp-connection': conn }, signal: ac.signal });
+  assert.equal(r.status, 200);
+  const reader = r.body!.getReader();
+  let text = '';
+  while (!text.includes('\n')) text += Buffer.from((await reader.read()).value!).toString();
+  assert.equal(JSON.parse(text.split('\n')[0]).params.update.content.text, 'late reply');
+  while (!text.includes('_mcontrolprogram/heartbeat')) text += Buffer.from((await reader.read()).value!).toString();
+  ac.abort();
+  assert.equal((await fetch(url, { headers: { authorization: 'Bearer a' } })).status, 400, 'a connection is needed');
 });
 
 test('notifications get 202; DELETE stops the agent', async () => {

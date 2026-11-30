@@ -9,6 +9,7 @@
  *   POST … with `Acp-Connection: <id>`                 body a request → NDJSON stream: agent notifications, then its response
  *                                                      body a notification (session/cancel) → 202
  *   DELETE … with `Acp-Connection: <id>`               stop the agent process
+ *   GET … with `Acp-Connection: <id>`                  NDJSON stream of what the agent sends while no request is open
  *
  * With an agent's **client approvals** on, an ask is also put to the client: its prompt stream carries the agent's
  * `session/request_permission` (once-options only, our id), and the client POSTs the JSON-RPC response (→ 202).
@@ -25,7 +26,7 @@ import { effective } from '../../core/plugin-api.js';
 import type { McpApi } from '../mcp/index.js';
 import type { ToolRuleStore } from '../mcp/rules.js';
 
-export interface AgentCfg { name: string; description?: string; command: string; args?: string; env?: string; cwd: string; denyModes?: string; gateway?: boolean; clientApprovals?: boolean; approvalWaitSec?: number }
+export interface AgentCfg { name: string; description?: string; command: string; args?: string; env?: string; cwd: string; denyModes?: string; gateway?: boolean; clientApprovals?: boolean; approvalWaitSec?: number; clientTools?: boolean }
 interface GlobalCfg { agents: AgentCfg[]; requestTimeoutMs: number }
 interface Cfg { agents: string[]; agentsDisabled?: string[]; idleDisconnectSec: number }
 type Msg = { jsonrpc?: '2.0'; id?: string | number | null; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
@@ -37,7 +38,7 @@ export const KINDS: Record<string, string> = {
   switch_mode: 'Switch the session mode', other: 'Anything else',
 };
 export const READ_ONLY = new Set(['read', 'search', 'think', 'fetch']);
-const MAX_BODY = 8 << 20, MAX_BUFFERED = 1000;
+const MAX_BODY = 8 << 20, MAX_BUFFERED = 1000, LISTEN_HEARTBEAT_MS = 2000;
 
 const agentSchema = {
   type: 'object',
@@ -52,6 +53,7 @@ const agentSchema = {
     denyModes: { type: 'string', title: 'Blocked modes', 'x-no-column': true, description: 'Session mode ids clients may not switch to, one per line (e.g. bypassPermissions): modes where the agent stops asking bypass the access rules.', format: 'multiline' },
     gateway: { type: 'boolean', title: 'Give sessions this MCP server', 'x-no-column': true, description: 'Replace the client\'s MCP server list with this MControlProgram server (same token as the client), so the agent\'s MCP tools go through MControlProgram too. Off: sessions get no MCP servers.', default: true },
     clientApprovals: { type: 'boolean', title: 'Client approvals', 'x-no-column': true, description: 'Also put "ask" decisions to the ACP client\'s user, as the agent\'s own session/request_permission (allow once / reject once). The Approvals page can still decide first. Off: only the Approvals page (and API keys) decide.', default: false },
+    clientTools: { type: 'boolean', title: 'Client files and terminal', 'x-no-column': true, description: 'Offer the agent the ACP client\'s file system and terminal (if the client has them) and relay its fs/* and terminal/* requests: an agent that uses them reads, writes and runs commands on the client\'s machine. Tools it still runs itself (e.g. search) need deny rules in its own config. Off: the client\'s capabilities are hidden.', default: false },
     approvalWaitSec: { type: 'integer', title: 'Approval wait (seconds)', 'x-no-column': true, description: 'How long a tool call waits for a decision before it is rejected; the agent\'s turn pauses meanwhile. 0 = MControlProgram default.', default: 0 },
   },
 };
@@ -78,6 +80,7 @@ export class Conn {
   private nextClientId = 1;
   private clientWaiting = new Map<string, { sink: ServerResponse; resolve: (m?: Msg) => void }>();
   private sinks: ServerResponse[] = [];
+  private listener?: ServerResponse;
   private buffered: Msg[] = [];
   // tool calls as announced on the stream: a permission request's toolCall is only an update referencing one by id
   private toolCalls = new Map<string, Record<string, unknown>>();
@@ -102,9 +105,27 @@ export class Conn {
 
   // ponytail: notifications go to the oldest open response (the running prompt); per-session routing if clients run parallel prompts on one connection
   notify(m: Msg) {
-    const s = this.sinks[0];
+    const s = this.sinks[0] ?? this.listener;
     if (s) s.write(JSON.stringify(m) + '\n');
     else if (this.buffered.push(m) > MAX_BUFFERED) this.buffered.shift();
+  }
+
+  /** A GET stream for what the agent sends between requests (e.g. replies after its prompt returned). One per connection. */
+  listen(res: ServerResponse) {
+    this.lastUsed = Date.now();
+    if (this.listener && this.listener !== res) this.listener.end();
+    this.listener = res;
+    res.flushHeaders();
+    for (const b of this.buffered.splice(0)) res.write(JSON.stringify(b) + '\n');
+    // a quiet agent still shows the stream is alive, so the client can re-check its own stop condition
+    const beat = setInterval(() => res.write(JSON.stringify({ jsonrpc: '2.0', method: '_mcontrolprogram/heartbeat', params: {} }) + '\n'), LISTEN_HEARTBEAT_MS);
+    res.on('close', () => {
+      clearInterval(beat);
+      if (this.listener !== res) return;
+      this.listener = undefined;
+      this.lastUsed = Date.now();
+      for (const w of [...this.clientWaiting.values()]) if (w.sink === res) w.resolve(undefined);
+    });
   }
 
   private track(m: Msg) {
@@ -124,7 +145,7 @@ export class Conn {
    * Undefined if no prompt is open, the stream ends, or `signal` fires (then the client is told to drop it).
    */
   askClient(method: string, params: unknown, signal: AbortSignal): Promise<Msg | undefined> {
-    const sink = this.sinks[0];
+    const sink = this.sinks[0] ?? this.listener;
     if (!sink || signal.aborted) return Promise.resolve(undefined);
     const id = `mcp-${this.nextClientId++}`;
     return new Promise((resolve) => {
@@ -167,11 +188,12 @@ export class Conn {
   }
 
   notifyAgent(m: Msg) { this.lastUsed = Date.now(); this.send({ method: m.method, params: m.params }); }
-  get busy() { return this.sinks.length > 0 || this.waiting.size > 0; }
+  get busy() { return this.sinks.length > 0 || this.waiting.size > 0 || !!this.listener; }
 
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.listener?.end();
     for (const w of [...this.clientWaiting.values()]) w.resolve(undefined);
     for (const w of [...this.waiting.values()]) w({ error: { code: -32000, message: 'agent process exited' } });
     this.proc.kill();
@@ -183,10 +205,12 @@ export class Conn {
 export function rewrite(m: Msg, c: Conn, gatewayUrl: string | undefined): Msg['error'] | undefined {
   const p = m.params ?? (m.params = {});
   switch (m.method) {
-    case 'initialize':
-      // no fs/terminal: the agent works in its own directory, and nothing reaches the client's machine
-      p.clientCapabilities = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+    case 'initialize': {
+      // by default no fs/terminal: the agent works in its own directory, and nothing reaches the client's machine
+      const cc = c.agent.clientTools ? p.clientCapabilities ?? {} : {};
+      p.clientCapabilities = { fs: { readTextFile: cc.fs?.readTextFile === true, writeTextFile: cc.fs?.writeTextFile === true }, terminal: cc.terminal === true };
       return;
+    }
     case 'authenticate':
       return { code: -32000, message: 'authentication is managed by MControlProgram (agent environment)' };
     case 'session/new': case 'session/load': case 'session/resume': case 'session/fork': {
@@ -273,8 +297,19 @@ const plugin: MControlProgramPlugin = {
     const conns = new Map<string, Conn>();
     let reaper: NodeJS.Timeout | undefined;
 
-    const permission = (http: HttpContext) => async (c: Conn, m: Msg) => {
-      if (m.method !== 'session/request_permission') throw Object.assign(new Error(`${m.method} is not offered to agents behind MControlProgram`), { code: -32601 });
+    const agentRequest = (http: HttpContext) => async (c: Conn, m: Msg) => {
+      if (m.method === 'session/request_permission') return permission(http, c, m);
+      if (c.agent.clientTools && /^(fs|terminal)\//.test(m.method ?? '')) {
+        // the client's own files and terminal: relayed on the open prompt stream (wait_for_exit may take a while)
+        const r = await c.askClient(m.method!, m.params, AbortSignal.timeout(g.requestTimeoutMs));
+        if (!r) throw Object.assign(new Error(`the client did not answer ${m.method}`), { code: -32000 });
+        if (r.error) throw Object.assign(new Error(r.error.message), { code: r.error.code });
+        return r.result;
+      }
+      throw Object.assign(new Error(`${m.method} is not offered to agents behind MControlProgram`), { code: -32601 });
+    };
+
+    const permission = async (http: HttpContext, c: Conn, m: Msg) => {
       const tc = c.toolCall(m.params?.toolCall);
       const kind = typeof tc.kind === 'string' && tc.kind in KINDS ? tc.kind : 'other';
       const entry = { serverId: ctx.serverId, instance: ctx.instanceName, principal: c.principal, upstream: c.agent.name, tool: kind, args: { title: tc.title, rawInput: tc.rawInput, locations: tc.locations } };
@@ -331,7 +366,12 @@ const plugin: MControlProgramPlugin = {
         if (cid && (!existing || existing.agent.name !== a.name)) return fail(res, 404, 'unknown connection; send initialize again');
         if (existing && existing.principal !== principal) return fail(res, 403, 'connection belongs to another principal');
         if (req.method === 'DELETE') { existing?.close(); return void res.writeHead(204).end(); }
-        if (req.method !== 'POST') return fail(res, 405, 'POST JSON-RPC messages');
+        if (req.method === 'GET') {
+          if (!existing) return fail(res, 400, 'no Acp-Connection header: send initialize first');
+          res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'acp-connection': existing.id });
+          return existing.listen(res);
+        }
+        if (req.method !== 'POST') return fail(res, 405, 'POST JSON-RPC messages, or GET to listen');
 
         let m: Msg;
         try { m = await readBody(req); } catch (e) { return fail(res, (e as any).status ?? 400, `bad request body: ${(e as Error).message}`); }
@@ -343,7 +383,7 @@ const plugin: MControlProgramPlugin = {
         let c = existing;
         if (!c) {
           if (m.method !== 'initialize') return fail(res, 400, 'no Acp-Connection header: send initialize first', m.id);
-          try { c = new Conn(a, principal, req.headers.authorization, permission(http), (x) => conns.delete(x.id)); }
+          try { c = new Conn(a, principal, req.headers.authorization, agentRequest(http), (x) => conns.delete(x.id)); }
           catch (e) { return fail(res, 502, (e as Error).message, m.id); }
           conns.set(c.id, c);
           ctx.log.info(`${a.name}: connection ${c.id} by ${principal}`);
@@ -362,6 +402,9 @@ const plugin: MControlProgramPlugin = {
           c.mcpHttp = !!r.result.agentCapabilities?.mcpCapabilities?.http;
           r.result.authMethods = [];
         }
+        // the directory the session is pinned to: a client serving the agent's fs/terminal maps paths under it
+        if (/^session\/(new|load|resume|fork)$/.test(m.method) && r.result && typeof r.result === 'object')
+          r.result._meta = { ...r.result._meta, 'mcontrolprogram/cwd': c.agent.cwd };
         res.end(JSON.stringify({ jsonrpc: '2.0', ...r }) + '\n');
       },
     };
