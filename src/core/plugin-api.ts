@@ -50,6 +50,14 @@ export interface AskSpec {
   subject: unknown;
 }
 
+/** How an HTTP plugin's ask may also reach its own client: a prompt the client's user answers, and how long to wait for one. */
+export interface AskChannel {
+  /** Ask the requester's user directly; 'cancel' = nobody answered, the ask stays pending for the Approvals page. */
+  elicit?: (message: string, signal: AbortSignal) => Promise<'accept' | 'decline' | 'cancel'>;
+  /** Overrides `approvalWaitSec` for this ask. */
+  waitSec?: number;
+}
+
 /** `ctx.ask` or fail closed: no approval system available means no. */
 export async function ask(ctx: Pick<ToolCallContext, 'ask'>, spec: AskSpec): Promise<string> {
   if (!ctx.ask) throw new Error(`needs human approval (${spec.reason ?? spec.summary}), but this call has no approval channel`);
@@ -143,7 +151,7 @@ export interface PluginContext {
 /** Given to `PluginInstance.http`: the plugin authenticates the request itself, then may ask for approvals as that principal. */
 export interface HttpContext {
   /** Like `ToolCallContext.ask`, for a request from `principal`; `tool` labels it on the Approvals page. */
-  ask(principal: string, tool: string, spec: AskSpec, signal?: AbortSignal): Promise<string>;
+  ask(principal: string, tool: string, spec: AskSpec, signal?: AbortSignal, channel?: AskChannel): Promise<string>;
   /** The principal of the request's `Authorization` header under this MCP server's auth (bearer tokens / OAuth), or undefined if it is not valid. */
   principal(req: IncomingMessage): Promise<string | undefined>;
 }

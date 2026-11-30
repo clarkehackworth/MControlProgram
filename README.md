@@ -166,6 +166,18 @@ MControlProgram stands between the two:
   decision is in the plugin's call log. It only ever picks `allow_once` or `reject_once`, so the agent
   never caches a grant past the rules. An ask still open after *approval wait* is rejected for that tool
   call. Once you approve it, the agent's identical retry goes through.
+- A permission request's tool call is often only a reference (devin sends just its `toolCallId`); its
+  kind, title and input come from the `tool_call` the agent announced on the stream before it, so the
+  rules see `execute`, not `other`.
+- Each ask is announced on the prompt stream as a `_mcontrolprogram/approval` notification
+  (`status: pending`, with `summary`, `reason`, `channel` and `waitSec`; then `approved` or `rejected`),
+  so a client can show that the agent is waiting. **Approval wait** (per agent, 0 = the global setting)
+  is how long the tool call waits; the agent's turn pauses meanwhile.
+- With **Client approvals** on, the ask is also put to the client's user, the ACP way: the stream
+  carries the agent's `session/request_permission` (with an `mcp-…` id and only its allow-once /
+  reject-once options), and the client POSTs the JSON-RPC response on the same connection (→ 202).
+  Whichever answers first, the client or the Approvals page, decides; the decision is logged as
+  `<principal> via client`. If the page decides first the client gets `$/cancel_request`.
 - It hides the client's file system and terminal capabilities and the agent's auth methods.
 - It replaces the client's MCP server list with this MControlProgram server, using the client's token
   (or with none). Clients cannot switch a session to a mode listed under **Blocked modes**.

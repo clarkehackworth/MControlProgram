@@ -9,6 +9,10 @@
  *   POST … with `Acp-Connection: <id>`                 body a request → NDJSON stream: agent notifications, then its response
  *                                                      body a notification (session/cancel) → 202
  *   DELETE … with `Acp-Connection: <id>`               stop the agent process
+ *
+ * With an agent's **client approvals** on, an ask is also put to the client: its prompt stream carries the agent's
+ * `session/request_permission` (once-options only, our id), and the client POSTs the JSON-RPC response (→ 202).
+ * Asks are announced on the stream as `_mcontrolprogram/approval` notifications (pending, then the decision).
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -21,7 +25,7 @@ import { effective } from '../../core/plugin-api.js';
 import type { McpApi } from '../mcp/index.js';
 import type { ToolRuleStore } from '../mcp/rules.js';
 
-export interface AgentCfg { name: string; description?: string; command: string; args?: string; env?: string; cwd: string; denyModes?: string; gateway?: boolean }
+export interface AgentCfg { name: string; description?: string; command: string; args?: string; env?: string; cwd: string; denyModes?: string; gateway?: boolean; clientApprovals?: boolean; approvalWaitSec?: number }
 interface GlobalCfg { agents: AgentCfg[]; requestTimeoutMs: number }
 interface Cfg { agents: string[]; agentsDisabled?: string[]; idleDisconnectSec: number }
 type Msg = { jsonrpc?: '2.0'; id?: string | number | null; method?: string; params?: any; result?: any; error?: { code: number; message: string } };
@@ -47,6 +51,8 @@ const agentSchema = {
     env: { type: 'string', title: 'Environment', description: 'KEY=VALUE per line; API keys go here, clients never see them', format: 'multiline', 'x-secret': true },
     denyModes: { type: 'string', title: 'Blocked modes', 'x-no-column': true, description: 'Session mode ids clients may not switch to, one per line (e.g. bypassPermissions): modes where the agent stops asking bypass the access rules.', format: 'multiline' },
     gateway: { type: 'boolean', title: 'Give sessions this MCP server', 'x-no-column': true, description: 'Replace the client\'s MCP server list with this MControlProgram server (same token as the client), so the agent\'s MCP tools go through MControlProgram too. Off: sessions get no MCP servers.', default: true },
+    clientApprovals: { type: 'boolean', title: 'Client approvals', 'x-no-column': true, description: 'Also put "ask" decisions to the ACP client\'s user, as the agent\'s own session/request_permission (allow once / reject once). The Approvals page can still decide first. Off: only the Approvals page (and API keys) decide.', default: false },
+    approvalWaitSec: { type: 'integer', title: 'Approval wait (seconds)', 'x-no-column': true, description: 'How long a tool call waits for a decision before it is rejected; the agent\'s turn pauses meanwhile. 0 = MControlProgram default.', default: 0 },
   },
 };
 
@@ -68,8 +74,13 @@ export class Conn {
   mcpHttp = false;
   private nextId = 1;
   private waiting = new Map<number, (m: Msg) => void>();
+  // our requests to the client (permission prompts): id → resolver, tied to the prompt stream that carried them
+  private nextClientId = 1;
+  private clientWaiting = new Map<string, { sink: ServerResponse; resolve: (m?: Msg) => void }>();
   private sinks: ServerResponse[] = [];
   private buffered: Msg[] = [];
+  // tool calls as announced on the stream: a permission request's toolCall is only an update referencing one by id
+  private toolCalls = new Map<string, Record<string, unknown>>();
   private closed = false;
   readonly proc: ChildProcess;
 
@@ -85,15 +96,50 @@ export class Conn {
 
   private fromAgent(m: Msg) {
     if (m.method === undefined) { const w = this.waiting.get(Number(m.id)); this.waiting.delete(Number(m.id)); w?.(m); return; }
-    if (m.id === undefined || m.id === null) return this.notify(m);
+    if (m.id === undefined || m.id === null) { this.track(m); return this.notify(m); }
     this.onAgentRequest(this, m).then((result) => this.send({ id: m.id, result }), (e) => this.send({ id: m.id, error: { code: e.code ?? -32603, message: String(e.message ?? e) } }));
   }
 
   // ponytail: notifications go to the oldest open response (the running prompt); per-session routing if clients run parallel prompts on one connection
-  private notify(m: Msg) {
+  notify(m: Msg) {
     const s = this.sinks[0];
     if (s) s.write(JSON.stringify(m) + '\n');
     else if (this.buffered.push(m) > MAX_BUFFERED) this.buffered.shift();
+  }
+
+  private track(m: Msg) {
+    const u = m.method === 'session/update' ? m.params?.update : undefined;
+    if (!u || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') || typeof u.toolCallId !== 'string') return;
+    this.toolCalls.set(u.toolCallId, merge(this.toolCalls.get(u.toolCallId), u));
+    if (this.toolCalls.size > MAX_BUFFERED) this.toolCalls.delete(this.toolCalls.keys().next().value!);
+  }
+
+  /** A permission request's tool call, completed from what the stream already said about it (ACP sends only an update). */
+  toolCall(tc: Record<string, unknown> = {}): Record<string, any> {
+    return typeof tc.toolCallId === 'string' ? merge(this.toolCalls.get(tc.toolCallId), tc) : tc;
+  }
+
+  /**
+   * Send a request to the client on the open prompt stream and wait for the response it POSTs back.
+   * Undefined if no prompt is open, the stream ends, or `signal` fires (then the client is told to drop it).
+   */
+  askClient(method: string, params: unknown, signal: AbortSignal): Promise<Msg | undefined> {
+    const sink = this.sinks[0];
+    if (!sink || signal.aborted) return Promise.resolve(undefined);
+    const id = `mcp-${this.nextClientId++}`;
+    return new Promise((resolve) => {
+      const abort = () => { if (this.clientWaiting.delete(id)) { sink.write(JSON.stringify({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }) + '\n'); resolve(undefined); } };
+      signal.addEventListener('abort', abort, { once: true });
+      this.clientWaiting.set(id, { sink, resolve: (m) => { signal.removeEventListener('abort', abort); this.clientWaiting.delete(id); resolve(m); } });
+      sink.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+  }
+
+  /** A JSON-RPC response the client POSTed to one of our requests. False if nothing is waiting for that id. */
+  clientResponse(m: Msg): boolean {
+    const w = this.clientWaiting.get(String(m.id));
+    w?.resolve(m);
+    return !!w;
   }
 
   /** Forward a client request; stream notifications into `res` until the agent responds. */
@@ -105,7 +151,10 @@ export class Conn {
     return new Promise<Msg>((resolve) => {
       const done = (r: Msg) => {
         clearTimeout(t); signal?.removeEventListener('abort', abort); this.waiting.delete(id);
-        if (res) this.sinks = this.sinks.filter((x) => x !== res);
+        if (res) {
+          this.sinks = this.sinks.filter((x) => x !== res);
+          for (const w of [...this.clientWaiting.values()]) if (w.sink === res) w.resolve(undefined);
+        }
         this.lastUsed = Date.now(); resolve({ ...r, id: m.id });
       };
       // the client gave up: tell the agent to stop the turn rather than leave it running unseen
@@ -123,6 +172,7 @@ export class Conn {
   close() {
     if (this.closed) return;
     this.closed = true;
+    for (const w of [...this.clientWaiting.values()]) w.resolve(undefined);
     for (const w of [...this.waiting.values()]) w({ error: { code: -32000, message: 'agent process exited' } });
     this.proc.kill();
     this.onClose(this);
@@ -150,6 +200,13 @@ export function rewrite(m: Msg, c: Conn, gatewayUrl: string | undefined): Msg['e
       if (mode !== undefined && lines(c.agent.denyModes).includes(String(mode))) return { code: -32000, message: `mode "${mode}" is blocked by the administrator` };
     }
   }
+}
+
+/** `base` updated with the fields `update` sets (null/undefined leave a field as it was), minus the update marker. */
+function merge(base: Record<string, unknown> = {}, update: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(update)) if (v !== undefined && v !== null && k !== 'sessionUpdate') out[k] = v;
+  return out;
 }
 
 /** The option to answer a permission request with: only ever a once-option, so the agent never caches a grant past our rules. */
@@ -218,17 +275,34 @@ const plugin: MControlProgramPlugin = {
 
     const permission = (http: HttpContext) => async (c: Conn, m: Msg) => {
       if (m.method !== 'session/request_permission') throw Object.assign(new Error(`${m.method} is not offered to agents behind MControlProgram`), { code: -32601 });
-      const tc = m.params?.toolCall ?? {};
+      const tc = c.toolCall(m.params?.toolCall);
       const kind = typeof tc.kind === 'string' && tc.kind in KINDS ? tc.kind : 'other';
       const entry = { serverId: ctx.serverId, instance: ctx.instanceName, principal: c.principal, upstream: c.agent.name, tool: kind, args: { title: tc.title, rawInput: tc.rawInput, locations: tc.locations } };
+      const summary = `${c.agent.name}: ${tc.title ?? kind}`;
+      const v = rules.verdict(c.agent.name, kind, READ_ONLY.has(kind));
+      const asks = v.action === 'ask';
+      const toClient = asks && !!c.agent.clientApprovals;
+      const announce = (status: string, extra: Record<string, unknown> = {}) => c.notify({ method: '_mcontrolprogram/approval', params: { sessionId: m.params?.sessionId, toolCallId: tc.toolCallId, status, summary, kind, ...extra } });
+      // the agent's own request, narrowed to once-options so a grant never outlives the rules; the answer decides the ask
+      const once = (m.params?.options ?? []).filter((o: any) => o.kind === 'allow_once' || o.kind === 'reject_once');
+      const elicit = toClient && once.length ? async (_message: string, signal: AbortSignal) => {
+        const r = await c.askClient('session/request_permission', { ...m.params, toolCall: tc, options: once }, signal);
+        const o = r?.result?.outcome;
+        const chosen = o?.outcome === 'selected' ? once.find((x: any) => x.optionId === o.optionId) : undefined;
+        return chosen ? (chosen.kind === 'allow_once' ? 'accept' : 'decline') : 'cancel';
+      } : undefined;
+      const waitSec = effective(c.agent.approvalWaitSec, ctx.global().approvalWaitSec);
+      if (asks) announce('pending', { reason: v.by, channel: elicit ? 'client' : 'approvals', waitSec });
       const t0 = Date.now();
       try {
-        const allowedBy = await rules.gate({ ask: (spec) => http.ask(c.principal, c.agent.name, spec) }, entry, READ_ONLY.has(kind),
-          { feature: 'acp_tool', summary: `${c.agent.name}: ${tc.title ?? kind}`, subject: { upstream: c.agent.name, tool: kind, title: tc.title, rawInput: tc.rawInput } });
+        const allowedBy = await rules.gate({ ask: (spec) => http.ask(c.principal, c.agent.name, spec, undefined, { elicit, waitSec }) }, entry, READ_ONLY.has(kind),
+          { feature: 'acp_tool', summary, subject: { upstream: c.agent.name, tool: kind, title: tc.title, rawInput: tc.rawInput } });
         try { rules.record({ ...entry, allowedBy, ms: Date.now() - t0 }); } catch { /* the decision stands */ }
+        if (asks) announce('approved', { by: allowedBy });
         return { outcome: pick(m.params?.options, true) };
       } catch (e) {
         ctx.log.info(`${c.agent.name}: ${tc.title ?? kind} refused: ${(e as Error).message}`);
+        if (asks) announce('rejected', { message: (e as Error).message });
         return { outcome: pick(m.params?.options, false) };
       }
     };
@@ -261,6 +335,9 @@ const plugin: MControlProgramPlugin = {
 
         let m: Msg;
         try { m = await readBody(req); } catch (e) { return fail(res, (e as any).status ?? 400, `bad request body: ${(e as Error).message}`); }
+        // the client answering one of our requests (a permission prompt)
+        if (existing && m && m.method === undefined && m.id != null && ('result' in m || 'error' in m))
+          return void res.writeHead(existing.clientResponse(m) ? 202 : 404).end();
         if (!m || typeof m.method !== 'string') return fail(res, 400, 'expected a JSON-RPC request or notification');
 
         let c = existing;

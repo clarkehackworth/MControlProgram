@@ -19,7 +19,7 @@ import { approvals, ApprovalError, type AskRequest } from '../core/approvals.js'
 import { plugins, depResolver } from '../core/plugin-loader.js';
 import { ScopedLogger, log } from '../core/logger.js';
 import { getGlobalConfig } from '../core/global-config.js';
-import type { AskSpec, MControlProgramPlugin, PluginInstance, ToolDefinition } from '../core/plugin-api.js';
+import type { AskChannel, AskSpec, MControlProgramPlugin, PluginInstance, ToolDefinition } from '../core/plugin-api.js';
 
 interface LiveInstance { record: PluginInstanceRecord; plugin: MControlProgramPlugin; instance: PluginInstance; error?: string; log: ScopedLogger }
 interface Session {
@@ -145,8 +145,8 @@ export class RunningServer {
     const li = m && [...this.live.values()].find((l) => !l.error && l.instance.http && sanitize(l.record.name || l.plugin.toolPrefix || l.plugin.id) === m[1]);
     if (!li) return next();
     req.url = m![2] || '/';
-    const ask = async (principal: string, tool: string, spec: AskSpec, signal?: AbortSignal) => {
-      const gate = await approvals.gate({ serverId: this.record.id, instanceId: li.record.id, instanceName: li.record.name, pluginId: li.plugin.id, tool, principal, args: {}, signal, ...spec });
+    const ask = async (principal: string, tool: string, spec: AskSpec, signal?: AbortSignal, channel?: AskChannel) => {
+      const gate = await approvals.gate({ serverId: this.record.id, instanceId: li.record.id, instanceName: li.record.name, pluginId: li.plugin.id, tool, principal, args: {}, signal, ...spec, ...channel });
       if (!gate.ok) throw new ApprovalError(gate.status, gate.message);
       return gate.by;
     };

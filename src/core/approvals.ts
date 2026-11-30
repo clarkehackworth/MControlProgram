@@ -32,6 +32,8 @@ export interface AskRequest {
   subject?: unknown;
   /** Set by the runtime when the 'client' channel is on and the client supports elicitation: asks the client's user directly. */
   elicit?: (message: string, signal: AbortSignal) => Promise<'accept' | 'decline' | 'cancel'>;
+  /** Overrides `approvalWaitSec` for this ask (e.g. an ACP agent whose turn simply pauses while it waits). */
+  waitSec?: number;
 }
 export type GateResult = { ok: true; by: string } | { ok: false; status: string; message: string };
 
@@ -150,7 +152,8 @@ export const approvals = {
       // block briefly in case the admin is watching; with a client prompt, until the client's user answers
       const prompt = req.elicit ? askClient(id, req, what) : undefined;
       await new Promise<void>((resolve) => {
-        const t = setTimeout(done, (prompt ? Math.max(g.approvalClientWaitSec, g.approvalWaitSec) : g.approvalWaitSec) * 1000);
+        const wait = req.waitSec && req.waitSec > 0 ? req.waitSec : g.approvalWaitSec;
+        const t = setTimeout(done, (prompt ? Math.max(g.approvalClientWaitSec, wait) : wait) * 1000);
         void prompt?.then(done);
         function done() { clearTimeout(t); waiters.get(id)?.delete(done); req.signal?.removeEventListener('abort', done); resolve(); }
         (waiters.get(id) ?? waiters.set(id, new Set()).get(id)!).add(done);

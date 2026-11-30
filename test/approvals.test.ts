@@ -129,6 +129,17 @@ test('client channel: the client prompt decides; retries share one open prompt; 
   assert.equal((await p4).ok, true); assert.ok(aborted);
 });
 
+test('waitSec overrides approvalWaitSec for one ask', async () => {
+  const t0 = Date.now();
+  const r = await approvals.gate({ ...req({ cmd: 'quick' }), waitSec: 0.05 } as any);
+  assert.equal((r as any).status, 'pending');
+  assert.ok(Date.now() - t0 < 900, 'did not wait the global 1s');
+  const slow = approvals.gate({ ...req({ cmd: 'slow' }), waitSec: 5 });
+  await new Promise((r) => setTimeout(r, 1200)); // past the global wait: still blocked
+  approvals.decide(approvals.list('pending').find((a) => a.args.cmd === 'slow')!.id, 'approved', 'jeff');
+  assert.equal((await slow).ok, true);
+});
+
 test('API keys: /api/v1 needs a key with the permission and the api channel; decides as apikey:<name>', async () => {
   const express = (await import('express')).default;
   const { keyApi } = await import('../src/admin/api.js');
