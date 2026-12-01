@@ -127,6 +127,25 @@ server port you create, and bind the server to `0.0.0.0` in its settings.
 Tools are named `<instance name>_<tool>`, so two `ssh` instances named `prod` and `staging` on one
 server give `prod_exec` and `staging_exec`.
 
+## HTTP API (agents without MCP)
+
+Every MCP server also serves a plain HTTP API on the same port, for agents that can make HTTP requests
+but cannot add an MCP server. It uses the same tokens (bearer or OAuth), exposes the same tools, and
+applies the same allow / ask / deny rules, approvals and logging.
+
+- `GET /api`: what the API is and how to authenticate (no auth needed). Give an agent this URL and it can find the rest.
+- `GET /api/openapi.json`: an OpenAPI 3.1 spec with one `POST /api/tools/<name>` per tool, its JSON Schema and annotations, and the server instructions.
+- `POST /api/tools/<name>`: the body is the arguments object, the response is the MCP tool result (`content`, `isError`).
+- `GET /api/tools`, `GET /api/resources[/<name>]`.
+
+```bash
+curl -s -X POST http://127.0.0.1:7801/api/tools/ssh_exec -H "Authorization: Bearer gdn_…" \
+  -H 'Content-Type: application/json' -d '{"host":"web01","command":"uptime"}'
+```
+
+Calls waiting for approval keep the request open for up to `approvalWaitSec`. Per-agent state (shells,
+cookie jars) is kept per token and released after `stateIdleSec` without calls.
+
 ## Proxying external MCP servers
 
 The built-in `mcp` plugin connects to other MCP servers and re-exposes their tools, so one

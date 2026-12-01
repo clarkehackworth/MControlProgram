@@ -19,16 +19,19 @@ import { approvals, ApprovalError, type AskRequest } from '../core/approvals.js'
 import { plugins, depResolver } from '../core/plugin-loader.js';
 import { ScopedLogger, log } from '../core/logger.js';
 import { getGlobalConfig } from '../core/global-config.js';
-import type { AskChannel, AskSpec, MControlProgramPlugin, PluginInstance, ToolDefinition } from '../core/plugin-api.js';
+import { apiRouter } from './rest.js';
+import type { AskChannel, AskSpec, MControlProgramPlugin, PluginInstance, ResourceDefinition, ToolDefinition } from '../core/plugin-api.js';
 
 interface LiveInstance { record: PluginInstanceRecord; plugin: MControlProgramPlugin; instance: PluginInstance; error?: string; log: ScopedLogger }
-interface Session {
-  id: string; transport: StreamableHTTPServerTransport; mcp: McpServer; principal: string;
-  startedAt: number; lastSeen: number; calls: number; clientInfo?: string;
+/** Who calls a tool: an MCP session, or an HTTP API caller (one per principal, no MCP session). */
+export interface Caller { id: string; principal: string; startedAt: number; lastSeen: number; calls: number; clientInfo?: string; mcp?: McpServer }
+interface Session extends Caller {
+  transport: StreamableHTTPServerTransport; mcp: McpServer;
   tools: Map<string, (RegisteredTool | RegisteredResource)[]>; // instanceId -> registered tools and resources
 }
 
 const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
+const prefixOf = (li: LiveInstance) => sanitize(li.record.name || li.plugin.toolPrefix || li.plugin.id);
 
 // Log the target URL incl. query (userinfo and hash dropped).
 function urlOf(args: any): string {
@@ -41,6 +44,9 @@ export class RunningServer {
   private http?: HttpServer;
   readonly sessions = new Map<string, Session>();
   readonly live = new Map<string, LiveInstance>();
+  /** HTTP API callers, keyed `api:<principal>`: their id stands in for the MCP session id (session-scoped shells, cookie jars). */
+  readonly apiCallers = new Map<string, Caller>();
+  private reaper?: NodeJS.Timeout;
   private oauth?: MControlProgramOAuthProvider;
   readonly log: ScopedLogger;
   startedAt = 0;
@@ -73,7 +79,8 @@ export class RunningServer {
         clientRegistrationOptions: { rateLimit: false }, tokenOptions: { rateLimit: false }, authorizationOptions: { rateLimit: false }, revocationOptions: { rateLimit: false } }));
       app.post('/consent', (req, res) => this.oauth!.consent(req, res).catch((e) => res.status(500).send(String(e))));
     }
-    app.get('/', (_req, res) => res.json({ mcontrolprogram: true, server: this.record.name, mcp: `${this.publicUrl}/mcp`, auth: mode }));
+    app.get('/', (_req, res) => res.json({ mcontrolprogram: true, server: this.record.name, mcp: `${this.publicUrl}/mcp`, api: `${this.publicUrl}/api`, auth: mode }));
+    app.use('/api', apiRouter(this));
     app.all('/mcp', this.authMiddleware(), (req, res) => this.handleMcp(req, res));
     app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
       this.log.error('http error', { error: String(err?.message ?? err) });
@@ -86,11 +93,18 @@ export class RunningServer {
       this.http = srv;
     });
     this.startedAt = Date.now();
+    // API callers have no session to close: release their state once idle as long as the state itself may be
+    this.reaper = setInterval(() => {
+      const cutoff = Date.now() - getGlobalConfig().stateIdleSec * 1000;
+      for (const c of this.apiCallers.values()) if (c.lastSeen < cutoff) void this.closeApiCaller(c.id, 'idle');
+    }, 60_000).unref();
     this.log.info(`MCP server "${this.record.name}" listening on ${this.record.host}:${this.record.port} (auth=${mode})`);
   }
 
   async stop() {
+    clearInterval(this.reaper);
     for (const s of [...this.sessions.values()]) await this.closeSession(s.id, 'server stopping');
+    for (const id of [...this.apiCallers.keys()]) await this.closeApiCaller(id, 'server stopping');
     for (const id of [...this.live.keys()]) await this.unloadInstance(id);
     await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
     this.http?.closeAllConnections?.();
@@ -142,7 +156,7 @@ export class RunningServer {
   /** `/plugins/<prefix>/rest` → that instance's `http` handler with `req.url` = `/rest`. */
   private pluginHttp(req: Request, res: Response, next: NextFunction) {
     const m = /^\/([^/?]+)(.*)$/.exec(req.url);
-    const li = m && [...this.live.values()].find((l) => !l.error && l.instance.http && sanitize(l.record.name || l.plugin.toolPrefix || l.plugin.id) === m[1]);
+    const li = m && [...this.live.values()].find((l) => !l.error && l.instance.http && prefixOf(l) === m[1]);
     if (!li) return next();
     req.url = m![2] || '/';
     const ask = async (principal: string, tool: string, spec: AskSpec, signal?: AbortSignal, channel?: AskChannel) => {
@@ -157,7 +171,7 @@ export class RunningServer {
   // ---------- auth ----------
 
   /** The caller's identity from its bearer token, or why it was refused. */
-  private async authenticate(header?: string): Promise<AuthInfo | string> {
+  async authenticate(header?: string): Promise<AuthInfo | string> {
     const mode = this.record.auth_mode;
     if (mode === 'none') return { token: '', clientId: 'anonymous', scopes: [], extra: { principal: 'anonymous' } } satisfies AuthInfo;
     const m = /^Bearer\s+(.+)$/i.exec(header ?? '');
@@ -174,7 +188,7 @@ export class RunningServer {
     return 'invalid token';
   }
 
-  private authMiddleware() {
+  authMiddleware() {
     return async (req: Request, res: Response, next: NextFunction) => {
       const a = await this.authenticate(req.headers.authorization);
       if (typeof a !== 'string') { (req as any).auth = a; return next(); }
@@ -216,11 +230,11 @@ export class RunningServer {
   }
 
   /** Admin-written server instructions followed by each healthy plugin instance's own usage notes. */
-  private instructions() {
+  instructions() {
     const parts = [this.record.instructions.trim()];
     for (const li of this.live.values()) {
       if (li.error || !li.instance.instructions) continue;
-      parts.push(li.instance.instructions.replaceAll('{prefix}', sanitize(li.record.name || li.plugin.toolPrefix || li.plugin.id)));
+      parts.push(li.instance.instructions.replaceAll('{prefix}', prefixOf(li)));
     }
     return parts.filter(Boolean).join('\n\n');
   }
@@ -229,13 +243,51 @@ export class RunningServer {
     const s = this.sessions.get(id);
     if (!s) return;
     this.sessions.delete(id);
-    for (const li of this.live.values()) { try { await li.instance.onSessionClosed?.(id); } catch { /* ignore */ } }
+    await this.releaseState(id);
     try { await s.mcp.close(); } catch { /* ignore */ }
     this.log.connection(`session closed (${reason}) principal=${s.principal} calls=${s.calls}`, undefined, id);
   }
 
+  private async releaseState(id: string) {
+    for (const li of this.live.values()) { try { await li.instance.onSessionClosed?.(id); } catch { /* ignore */ } }
+  }
+
+  /** The HTTP API caller for `principal`, created on first use. */
+  apiCaller(principal: string): Caller {
+    const id = `api:${principal}`;
+    let c = this.apiCallers.get(id);
+    if (!c) {
+      c = { id, principal, startedAt: Date.now(), lastSeen: Date.now(), calls: 0, clientInfo: 'http-api' };
+      this.apiCallers.set(id, c);
+      this.log.connection(`HTTP API caller ${principal}`, { principal, client: c.clientInfo }, id);
+    }
+    return c;
+  }
+
+  async closeApiCaller(id: string, reason: string) {
+    const c = this.apiCallers.get(id);
+    if (!c) return;
+    this.apiCallers.delete(id);
+    await this.releaseState(id);
+    this.log.connection(`HTTP API caller released (${reason}) principal=${c.principal} calls=${c.calls}`, undefined, id);
+  }
+
+  /** Every exposed tool by full name (`<prefix>_<tool>`), read live from the loaded instances. */
+  toolIndex() {
+    const out = new Map<string, { li: LiveInstance; tool: ToolDefinition }>();
+    for (const li of this.live.values()) if (!li.error) for (const tool of li.instance.tools) out.set(`${prefixOf(li)}_${sanitize(tool.name)}`, { li, tool });
+    return out;
+  }
+
+  /** Every exposed resource by full name, as registered over MCP. */
+  resourceIndex() {
+    const out = new Map<string, { li: LiveInstance; resource: ResourceDefinition }>();
+    for (const li of this.live.values()) if (!li.error) for (const resource of li.instance.resources ?? []) out.set(`${prefixOf(li)}_${sanitize(resource.name)}`, { li, resource });
+    return out;
+  }
+
   private registerInstanceTools(session: Session, li: LiveInstance) {
-    const prefix = sanitize(li.record.name || li.plugin.toolPrefix || li.plugin.id);
+    const prefix = prefixOf(li);
     const regs: (RegisteredTool | RegisteredResource)[] = [];
     for (const r of li.instance.resources ?? []) {
       try {
@@ -258,7 +310,7 @@ export class RunningServer {
     session.tools.set(li.record.id, regs);
   }
 
-  private async invoke(session: Session, li: LiveInstance, tool: ToolDefinition, fullName: string, args: any, extra: any) {
+  async invoke(session: Caller, li: LiveInstance, tool: ToolDefinition, fullName: string, args: any, extra: any) {
     const t0 = Date.now();
     session.calls++; session.lastSeen = t0;
     const lvl = this.record.log_level;
@@ -296,10 +348,11 @@ export class RunningServer {
   }
 
   /** The 'client' approval channel: ask the client's own user via form elicitation (yes/no, no fields), tied to this tool call's stream. */
-  private elicitFor(session: Session, extra: any): AskRequest['elicit'] {
+  private elicitFor(session: Caller, extra: any): AskRequest['elicit'] {
     const g = getGlobalConfig();
-    if (g.approvalChannel !== 'client' || !session.mcp.server.getClientCapabilities()?.elicitation?.form) return undefined;
-    return async (message, signal) => (await session.mcp.server.elicitInput({ mode: 'form', message, requestedSchema: { type: 'object', properties: {} } },
+    const mcp = session.mcp;
+    if (g.approvalChannel !== 'client' || !mcp?.server.getClientCapabilities()?.elicitation?.form) return undefined;
+    return async (message, signal) => (await mcp.server.elicitInput({ mode: 'form', message, requestedSchema: { type: 'object', properties: {} } },
       { signal, timeout: g.approvalClientWaitSec * 1000, relatedRequestId: extra.requestId })).action;
   }
 
@@ -315,7 +368,7 @@ export class RunningServer {
     }
     return {
       id: this.record.id, running: !!this.http, startedAt: this.startedAt, url: `${this.publicUrl}/mcp`, error: this.error,
-      sessions: [...this.sessions.values()].map((s) => ({ id: s.id, principal: s.principal, client: s.clientInfo, startedAt: s.startedAt, lastSeen: s.lastSeen, calls: s.calls })),
+      sessions: [...this.sessions.values(), ...this.apiCallers.values()].map((s) => ({ id: s.id, principal: s.principal, client: s.clientInfo, startedAt: s.startedAt, lastSeen: s.lastSeen, calls: s.calls })),
       instances: inst,
     };
   }

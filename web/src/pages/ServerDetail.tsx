@@ -43,6 +43,8 @@ function General({ server, reload }: { server: Server; reload: () => Promise<voi
   const name = server.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')
   const bearer = server.auth_mode === 'bearer' || server.auth_mode === 'both'
   const cli = `claude mcp add --transport http ${name} ${url}${bearer ? ' --header "Authorization: Bearer <TOKEN>"' : ''}`
+  const apiUrl = url.replace(/\/mcp$/, '/api')
+  const prompt = `MControlProgram tools are available over HTTP at ${apiUrl}. GET it first: it explains the API and links an OpenAPI spec listing every tool and its parameters.${bearer ? ' Send "Authorization: Bearer <TOKEN>" on every other request.' : ''}`
   const json = JSON.stringify({ mcpServers: { [name]: { type: 'http', url, ...(bearer ? { headers: { Authorization: 'Bearer <TOKEN>' } } : {}) } } }, null, 2)
   return (
     <>
@@ -76,6 +78,9 @@ function General({ server, reload }: { server: Server; reload: () => Promise<voi
         <div className="row" style={{ alignItems: 'flex-start' }}><pre style={{ flex: 1 }}>{cli}</pre><CopyButton text={cli} /></div>
         <h3 style={{ marginTop: 12 }}>.mcp.json / claude_desktop_config.json</h3>
         <div className="row" style={{ alignItems: 'flex-start' }}><pre style={{ flex: 1 }}>{json}</pre><CopyButton text={json} /></div>
+        <h3 style={{ marginTop: 12 }}>Agents without MCP: HTTP API</h3>
+        <p className="muted small">Same tools, tokens, rules and approvals over plain HTTP + OpenAPI: <code>{apiUrl}</code>. Give the agent this prompt:</p>
+        <div className="row" style={{ alignItems: 'flex-start' }}><pre style={{ flex: 1, whiteSpace: 'pre-wrap' }}>{prompt}</pre><CopyButton text={prompt} /></div>
       </div>
     </>
   )
