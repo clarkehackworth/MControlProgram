@@ -251,11 +251,11 @@ g diff --name-only -z "$base" "$sha"
 // ---- MControlProgram's clone, driven by agents (git / write_file / push tools) ------------------------------
 
 /** Subcommands agents may run in the host clone; the read ones fall under the read-only policy. No push (the push tool), config, remote, submodule, am. */
-export const WT_READ = ['status', 'log', 'diff', 'show', 'ls-files', 'rev-parse', 'merge-base', 'describe', 'shortlog'];
+export const WT_READ = ['status', 'log', 'diff', 'show', 'ls-files', 'rev-parse', 'merge-base', 'describe', 'shortlog', 'grep'];
 export const WT_WRITE = ['pull', 'fetch', 'switch', 'checkout', 'restore', 'branch', 'stash', 'merge', 'rebase', 'cherry-pick', 'revert', 'reset', 'add', 'rm', 'mv', 'commit', 'clean'];
 /** Options that run commands, read or write files outside the repo, or reach other repos: long ones under any abbreviation git accepts. */
 const WT_LONG = ['--exec', '--upload-pack', '--receive-pack', '--output', '--no-index', '--pathspec-from-file', '--file', '--template', '--contents', '--recurse-submodules', '--ignore-revs-file', '--open-files-in-pager'];
-const WT_SHORT: Record<string, string> = { commit: 'Ft', merge: 'F', rebase: 'x' };
+const WT_SHORT: Record<string, string> = { commit: 'Ft', merge: 'F', rebase: 'x', grep: 'Of' };
 /** Throws unless `git <cmd> <args>` is allowed in the host clone. Errs on the side of refusing (e.g. `-mFix` reads as -F: use --message=). */
 export function workdirCheck(cmd: string, args: string[]): void {
   if (![...WT_READ, ...WT_WRITE].includes(cmd)) throw new Error(`git ${cmd} is not available here; allowed: ${[...WT_READ, ...WT_WRITE].join(', ')} (push with the push tool)`);
@@ -695,7 +695,7 @@ g for-each-ref --format='%(refname)%09%(objectname)%09%(*objectname)' refs/remot
           await deleteBranch(r, branch, call.log);
           return { deleted: branch };
         }),
-      tool('git', `Run git in MControlProgram's own clone of the repo (on the git host, shared by every agent on it): pull / fetch from origin, switch branches, merge, rebase, cherry-pick, stash, reset, add / rm, commit, and status / log / diff / show to look around. Returns git's output and exit code; a conflict exits non-zero and lists the files: read the sides with \`show :1:<path>\` (base) \`:2:\` (ours) \`:3:\` (theirs), write the result with write_file, then commit or \`rebase --continue\` (or \`merge --abort\`). Editors are off: give messages with --message=. Commits are by MControlProgram's git identity. Push the result with push. Allowed: ${[...WT_READ, ...WT_WRITE].join(', ')}.`,
+      tool('git', `Run git in MControlProgram's own clone of the repo (on the git host, shared by every agent on it): pull / fetch from origin, switch branches, merge, rebase, cherry-pick, stash, reset, add / rm, commit, and status / log / diff / show / grep to look around. Returns git's output and exit code; a conflict exits non-zero and lists the files: read the sides with \`show :1:<path>\` (base) \`:2:\` (ours) \`:3:\` (theirs), write the result with write_file, then commit or \`rebase --continue\` (or \`merge --abort\`). Editors are off: give messages with --message=. Commits are by MControlProgram's git identity. Push the result with push. Allowed: ${[...WT_READ, ...WT_WRITE].join(', ')}.`,
         { command: z.string().describe('git subcommand, e.g. "pull"'), args: z.array(z.string()).optional().describe('Its arguments, one per item, e.g. ["--rebase", "origin", "main"]') },
         async (r, a, call, gate) => {
           const args: string[] = a.args ?? [];

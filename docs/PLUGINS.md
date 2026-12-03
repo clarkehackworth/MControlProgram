@@ -399,7 +399,7 @@ Agent workflow:
 **Working in the host clone.** Agents without a clone of their own (or that shouldn't fetch from the git server) can do the git work in MControlProgram's clone:
 
 - **`git {command, args}`** runs one git subcommand there and returns its output and exit code. A conflict doesn't throw: it exits non-zero and lists the files.
-  - Read-only, under the `workdir_read` rule: `status`, `log`, `diff`, `show`, `ls-files`, `rev-parse`, `merge-base`, `describe`, `shortlog`.
+  - Read-only, under the `workdir_read` rule: `status`, `log`, `diff`, `show`, `ls-files`, `rev-parse`, `merge-base`, `describe`, `shortlog`, `grep`.
   - Changing, under `workdir`: `pull`, `fetch`, `switch`, `checkout`, `restore`, `branch`, `stash`, `merge`, `rebase`, `cherry-pick`, `revert`, `reset`, `add`, `rm`, `mv`, `commit`, `clean`.
   - No `push` (see below), `config`, `remote`, `submodule` or `am`. Options that run commands or read or write outside the clone are refused, under any abbreviation: `--exec`, `--upload-pack`, `--receive-pack`, `--output`, `--no-index`, `--pathspec-from-file`, `--file`, `--template`, `--contents`, `--recurse-submodules`, `--ignore-revs-file`, plus `-F`/`-t` on commit, `-F` on merge, `-x` on rebase. `pull` and `fetch` take only `origin` as remote. Give option values as `--opt=value`, messages as `--message=` (`-mFix` reads as `-F`).
   - Editors and pagers are off (`commit --no-edit` takes the merge message), hooks never run, and commits are by the host's identity. Output is capped at 100 KB.

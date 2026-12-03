@@ -458,9 +458,9 @@ test('gh provider: draft status through gh api graphql', async () => {
 });
 
 test('working in the host clone: pull with a conflict, resolve, commit, push; risky git refused', async () => {
-  for (const [c, args] of [['config', []], ['push', []], ['commit', ['-F', '/etc/passwd']], ['commit', ['-qF/x']], ['log', ['--out=x']], ['rebase', ['--exe=sh']], ['rebase', ['-ix', 'sh']], ['diff', ['--no-index', '/etc/passwd', 'x']], ['pull', ['/tmp/x']], ['fetch', ['https://evil/x']]] as [string, string[]][])
+  for (const [c, args] of [['config', []], ['push', []], ['commit', ['-F', '/etc/passwd']], ['commit', ['-qF/x']], ['log', ['--out=x']], ['rebase', ['--exe=sh']], ['rebase', ['-ix', 'sh']], ['diff', ['--no-index', '/etc/passwd', 'x']], ['grep', ['-f', '/etc/passwd', 'x']], ['grep', ['-O']], ['grep', ['--open-files=sh', 'x']], ['pull', ['/tmp/x']], ['fetch', ['https://evil/x']]] as [string, string[]][])
     assert.throws(() => workdirCheck(c, args), undefined, `${c} ${args}`);
-  for (const [c, args] of [['pull', ['--rebase', 'origin', 'main']], ['commit', ['--message=Fix it']], ['log', ['--oneline', '-n', '3']], ['checkout', ['--', '-F']], ['stash', ['pop']]] as [string, string[]][])
+  for (const [c, args] of [['pull', ['--rebase', 'origin', 'main']], ['commit', ['--message=Fix it']], ['log', ['--oneline', '-n', '3']], ['checkout', ['--', '-F']], ['stash', ['pop']], ['grep', ['-n', '-e', 'foo', '--', 'src']]] as [string, string[]][])
     workdirCheck(c, args);
 
   const inst: any = await plugin.create({ instanceId: 'i4', instanceName: 'git', serverId: 's', config: { repos: ['demo'] }, pluginConfig: config, global: () => ({}) as any, log, dep: () => undefined } as any);
