@@ -28,6 +28,14 @@ test('HTTP API: discovery, auth, calls, validation and tool rules match MCP', as
     assert.deepEqual(op.requestBody.content['application/json'].schema.required, ['message']);
     assert.equal(op['x-annotations'].readOnlyHint, true);
 
+    const all: any = await (await req('/api/tools')).json();
+    assert.ok(all.tools.length > 1 && all.tools.every((t: any) => t.inputSchema));
+    const found: any = await (await req('/api/tools?q=ECHO_SAY&compact=1')).json();
+    assert.deepEqual(found.tools.map((t: any) => t.name), ['echo_say']);
+    assert.equal(found.tools[0].inputSchema, undefined);
+    assert.equal(found.tools[0].annotations.readOnlyHint, true);
+    assert.deepEqual((await (await req('/api/tools?q=zzz-none')).json() as any).tools, []);
+
     const ok: any = await (await req('/api/tools/echo_say', { method: 'POST', body: JSON.stringify({ message: 'hi' }) })).json();
     assert.equal(ok.content[0].text, '> hi');
     assert.equal((await req('/api/tools/echo_say', { method: 'POST', body: '{}' })).status, 400);

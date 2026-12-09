@@ -66,6 +66,7 @@ BrowserPaw has its own URL access rules (allow, ask or deny by default), pushed 
   edited from the Plugins page with plugin-provided actions and wizards) plus a per-instance config
   (what each MCP server exposes and how). Built-in:
   `ssh` (exec, persistent shells, SFTP, per-host and global command allow/deny, command log),
+  `adb` (Android devices over USB or Wi-Fi: shell, screenshots, files; USB autodetect and wireless pairing),
   `web` (HTTP requests, page-to-text, global and per-instance URL allow/deny, private-network
   blocking, server-side credential injection, isolated cookie jars, request log),
   `mcp` (proxy other MCP servers with per-tool allow/ask/deny), `acp` (proxy local ACP agents such as
@@ -136,7 +137,8 @@ applies the same allow / ask / deny rules, approvals and logging.
 - `GET /api`: what the API is and how to authenticate (no auth needed). Give an agent this URL and it can find the rest.
 - `GET /api/openapi.json`: an OpenAPI 3.1 spec with one `POST /api/tools/<name>` per tool, its JSON Schema and annotations, and the server instructions.
 - `POST /api/tools/<name>`: the body is the arguments object, the response is the MCP tool result (`content`, `isError`).
-- `GET /api/tools`, `GET /api/resources[/<name>]`.
+- `GET /api/tools[/<name>]`: `?q=<text>` keeps tools whose name, title or description contains it, `?compact=1` leaves out the input schemas (get one with `/api/tools/<name>`).
+- `GET /api/resources[/<name>]`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:7801/api/tools/ssh_exec -H "Authorization: Bearer gdn_…" \
@@ -342,7 +344,7 @@ Things worth knowing before you write a real one:
 ```
 src/core      config, sqlite, crypto, logger, secrets, plugin API + loader, store
 src/mcp       runtime (one Express app + MCP sessions per server), OAuth provider, manager
-src/plugins   built-in ssh, web, mcp, browserpaw, git and sandbox plugins
+src/plugins   built-in ssh, adb, web, mcp, browserpaw, git and sandbox plugins
 src/admin     REST API for the UI
 web/          Vite + React admin UI
 test/         node:test unit tests (npm test); npm run test:ssh runs live ssh tests against a throwaway sshd

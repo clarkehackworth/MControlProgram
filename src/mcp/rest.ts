@@ -4,7 +4,7 @@
  *
  *   GET  /api                  what this is and how to use it (no auth)
  *   GET  /api/openapi.json     OpenAPI 3.1, one POST path per tool
- *   GET  /api/tools[/{name}]   tool list / one tool with its input schema
+ *   GET  /api/tools[/{name}]   tool list (?q= filter, ?compact=1 drops schemas) / one tool with its input schema
  *   POST /api/tools/{name}     call: body = the arguments object, response = the MCP tool result
  *   GET  /api/resources[/{name}]
  */
@@ -45,6 +45,7 @@ export function apiRouter(srv: RunningServer) {
     return [
       `HTTP API to the same tools as the MCP endpoint ${srv.publicUrl}/mcp, under the same rules, approvals and logs.`,
       authed ? 'Authenticate every request except GET /api with `Authorization: Bearer <token>`, the same token (or OAuth access token) the MCP server accepts.' : 'No authentication is required.',
+      `Find tools with GET ${base()}/tools?compact=1&q=<word> (names and descriptions, no schemas), then GET ${base()}/tools/{name} for one tool's input schema; the full list and ${base()}/openapi.json can be large.`,
       `Call a tool with POST ${base()}/tools/{name} and a JSON object of its arguments as the body; the response is the MCP tool result {content:[{type:"text",text}], isError?}.`,
       `Calls that need human approval wait up to ${wait}s; use an HTTP timeout of at least ${wait + 60}s. If the result says approval is pending, repeat the same call later.`,
       'Per-agent state (open shells, cookie jars) is kept per token, as for one MCP session.',
@@ -65,7 +66,10 @@ export function apiRouter(srv: RunningServer) {
   r.get('/openapi.json', (_req, res) => {
     const err = (d: string) => ({ description: d, content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } });
     const paths: Record<string, any> = {
-      '/api/tools': { get: { operationId: 'listTools', summary: 'List tools with their input schemas', responses: { 200: { description: 'Tools', content: { 'application/json': { schema: { type: 'object', properties: { tools: { type: 'array', items: { type: 'object' } } } } } } } } } },
+      '/api/tools': { get: { operationId: 'listTools', summary: 'List tools with their input schemas', parameters: [
+        { name: 'q', in: 'query', schema: { type: 'string' }, description: 'Only tools whose name, title or description contains this (case-insensitive)' },
+        { name: 'compact', in: 'query', schema: { type: 'boolean' }, description: 'Omit input schemas; GET /api/tools/{name} gives one' },
+      ], responses: { 200: { description: 'Tools', content: { 'application/json': { schema: { type: 'object', properties: { tools: { type: 'array', items: { type: 'object' } } } } } } } } } },
       '/api/resources': { get: { operationId: 'listResources', summary: 'List readable resources', responses: { 200: { description: 'Resources' } } } },
       '/api/resources/{name}': { get: { operationId: 'readResource', summary: 'Read a resource', parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }], responses: { 200: { description: 'Resource contents' }, 404: err('Unknown resource') } } },
     };
@@ -87,7 +91,12 @@ export function apiRouter(srv: RunningServer) {
     });
   });
 
-  r.get('/tools', (_req, res) => { res.json({ tools: [...srv.toolIndex()].map(([n, { tool }]) => describe(n, tool)) }); });
+  r.get('/tools', (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.toLowerCase() : '';
+    const compact = req.query.compact !== undefined && req.query.compact !== '0' && req.query.compact !== 'false';
+    const tools = [...srv.toolIndex()].filter(([n, { tool }]) => !q || [n, tool.title, tool.description].some((s) => s?.toLowerCase().includes(q)));
+    res.json({ tools: tools.map(([n, { tool }]) => compact ? { name: n, title: tool.title, description: tool.description, annotations: tool.annotations } : describe(n, tool)) });
+  });
 
   r.get('/tools/:name', (req, res) => {
     const t = srv.toolIndex().get(req.params.name);
