@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
 import { Alert, Badge, LoadingRow, Field, Modal, PendingAsks, RuleGroup, api, useAction, useApi, type RuleOps, type Server } from '@mcontrolprogram/ui'
 
 type Kind = 'program' | 'prefix' | 'regex' | 'write'
@@ -10,7 +10,11 @@ interface Target { action: Action; kind: Kind; value: string; host?: string; com
 interface Why { verdict: { ask?: string; blocked?: string }; overriding: Rule[]; writes: string[]; unknown: string[] }
 interface Preview { total: number; hits: number; example?: string; conflicts: Rule[] }
 
-const act = <T,>(key: string, body: Record<string, unknown> = {}) => api<{ result: T }>(`/plugins/ssh/actions/${key}`, { method: 'POST', body }).then((r) => r.result)
+/** Which plugin's rule store this panel drives (ssh, or a plugin using `SshApi.commandRuleStore`) and what its targets are called. */
+export interface CommandsCfg { plugin: string; noun: string; tools: string[] }
+const Ctx = createContext<CommandsCfg>({ plugin: 'ssh', noun: 'host', tools: ['exec', 'shell', 'sftp'] })
+const useCfg = () => useContext(Ctx)
+const useAct = () => { const { plugin } = useCfg(); return <T,>(key: string, body: Record<string, unknown> = {}) => api<{ result: T }>(`/plugins/${plugin}/actions/${key}`, { method: 'POST', body }).then((r) => r.result) }
 
 const KINDS: { kind: Kind; title: string; label: string; help: string; placeholder: string }[] = [
   { kind: 'program', title: 'Programs', label: 'Program', help: 'A program name, wherever it runs in the command line: after ; && | $( … and behind sudo, env, xargs and similar. Several names separated by spaces add one rule each.', placeholder: 'rm' },
@@ -28,7 +32,13 @@ const isCmd = (t: string) => t === 'exec' || t === 'shell'
 const dirOf = (f: string) => f.includes('/') ? f.replace(/\/[^/]*$/, '') || '/' : f
 
 /** SSH plugin: admin command rules (default policy + block/ask/allow by program, command prefix, regex; optionally per host), pending asks, and the log of what agents ran. */
-export default function SshCommands({ hosts }: { hosts: string[] }) {
+export default function SshCommands({ hosts, cfg, scope }: { hosts: string[]; cfg?: CommandsCfg; scope?: ReactNode }) {
+  const outer = useContext(Ctx)
+  return <Ctx.Provider value={cfg ?? outer}><Commands hosts={hosts} scope={scope} /></Ctx.Provider>
+}
+
+function Commands({ hosts, scope }: { hosts: string[]; scope?: ReactNode }) {
+  const act = useAct(); const { plugin } = useCfg()
   const [state, setState] = useState<{ policy?: Policy; rules: Rule[] }>({ rules: [] }) // no policy until loaded: no radio lit
   const [dialog, setDialog] = useState<Target>()
   const [switching, setSwitching] = useState<Policy>()
@@ -61,7 +71,7 @@ export default function SshCommands({ hosts }: { hosts: string[] }) {
 
   return (
     <>
-      <PendingAsks plugin="ssh" title="Commands waiting for approval" hideEmpty />
+      <PendingAsks plugin={plugin} title="Commands waiting for approval" hideEmpty />
       <div className="card">
         <div className="row between">
           <h2 style={{ margin: 0 }}>Command rules</h2>
@@ -88,7 +98,7 @@ export default function SshCommands({ hosts }: { hosts: string[] }) {
         {(policy !== 'allow' || allowCount > 0) && <RuleGroup title="Allowed" kind="ok" rules={rules.filter((r) => r.action === 'allow')} kinds={KINDS} ops={opsFor('allow')}
           desc={policy !== 'allow' ? 'Every command in a line must match one.' : 'Not in use while the default is allow; kept for when you switch to ask or deny.'} dim={policy === 'allow'} />}
         <p className="muted small" style={{ marginBottom: 0 }}>
-          Applies to <code>exec</code> and <code>shell_send</code> on every SSH instance and host, immediately (open shells are kept). Each host's own command patterns are checked after these.
+          {scope ?? <>Applies to <code>exec</code> and <code>shell_send</code> on every SSH instance and host, immediately (open shells are kept). Each host's own command patterns are checked after these.</>}
           Commands are found everywhere in the line: pipes, <code>&&</code>, <code>$( )</code>, <code>sudo</code>/<code>xargs</code>/<code>find -exec</code>, and inside <code>sh -c "…"</code> and <code>ssh host "…"</code>.
           Under deny by default a line that can't be fully checked (a program or script built from <code>$VARs</code>, a shell reading stdin or a script file, syntax errors) is refused; under ask by default it waits for your approval.
           Asks block the agent for a short while, then it is told to check back; decide here or on the Approvals page.
@@ -104,6 +114,7 @@ export default function SshCommands({ hosts }: { hosts: string[] }) {
 
 /** Switching to ask/deny: offer to allow every program run recently, so nothing that works today silently breaks (or starts asking). */
 function DenyDialog({ to, onClose, onDone }: { to: Policy; onClose: () => void; onDone: () => Promise<void> }) {
+  const act = useAct()
   const [progs, setProgs] = useState<[string, number][]>()
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const { run, busy, error } = useAction()
@@ -135,13 +146,19 @@ function DenyDialog({ to, onClose, onDone }: { to: Policy; onClose: () => void; 
 }
 
 /** The rule dialog on its own (Approvals page): loads the default policy itself. `onDone` gets the action saved. */
-export function SshRuleDialog({ init, onClose, onDone }: { init: Target; onClose: () => void; onDone: (action: Action) => Promise<void> }) {
+export function SshRuleDialog({ cfg, ...p }: { init: Target; onClose: () => void; onDone: (action: Action) => Promise<void>; cfg?: CommandsCfg }) {
+  const outer = useContext(Ctx)
+  return <Ctx.Provider value={cfg ?? outer}><StandaloneRuleDialog {...p} /></Ctx.Provider>
+}
+function StandaloneRuleDialog({ init, onClose, onDone }: { init: Target; onClose: () => void; onDone: (action: Action) => Promise<void> }) {
+  const act = useAct()
   const [st, setSt] = useState<{ policy: Policy; rules: Rule[] }>()
   useEffect(() => { void act<{ policy: Policy; rules: Rule[] }>('rules').then(setSt) }, [])
   return st ? <RuleDialog init={init} policy={st.policy} rules={st.rules} hosts={[]} onClose={onClose} onDone={onDone} /> : null
 }
 
 function RuleDialog({ init, policy, rules, hosts, onClose, onDone }: { init: Target; policy: Policy; rules: Rule[]; hosts: string[]; onClose: () => void; onDone: (action: Action) => Promise<void> }) {
+  const act = useAct(); const { noun } = useCfg()
   const [action, setAction] = useState(init.action)
   const [kind, setKind] = useState(init.kind)
   const [value, setValue] = useState(init.value)
@@ -229,7 +246,7 @@ function RuleDialog({ init, policy, rules, hosts, onClose, onDone }: { init: Tar
       </Field>
       <Field label="Hosts">
         <select value={host} onChange={(e) => setHost(e.target.value)} style={{ width: 220 }}>
-          <option value="">All hosts</option>{[...new Set([...hosts, ...(init.host ? [init.host] : [])])].map((h) => <option key={h} value={h}>Only {h}</option>)}
+          <option value="">All {noun}s</option>{[...new Set([...hosts, ...(init.host ? [init.host] : [])])].map((h) => <option key={h} value={h}>Only {h}</option>)}
         </select>
       </Field>
 
@@ -262,6 +279,7 @@ function RuleDialog({ init, policy, rules, hosts, onClose, onDone }: { init: Tar
 }
 
 function CommandLog({ state, hosts, onRule }: { state: { policy: Policy; rules: Rule[] }; hosts: string[]; onRule: (t: Target) => void }) {
+  const act = useAct(); const { noun, tools, plugin } = useCfg()
   const [servers] = useApi<Server[]>('/servers')
   const [range, setRange] = useState<number | 'custom'>(86400e3)
   const [from, setFrom] = useState(() => toLocalInput(Date.now() - 86400e3))
@@ -299,15 +317,15 @@ function CommandLog({ state, hosts, onRule }: { state: { policy: Policy; rules: 
         </select>
         {range === 'custom' && <><input type="datetime-local" value={from} onChange={(e) => setFrom(e.target.value)} /> <span className="muted">to</span> <input type="datetime-local" value={to} onChange={(e) => setTo(e.target.value)} /></>}
         <select value={f.outcome} onChange={(e) => setF({ ...f, outcome: e.target.value })} style={{ width: 130 }}><option value="">Allowed & blocked</option><option value="allowed">Allowed</option><option value="blocked">Blocked</option><option value="error">Errors</option></select>
-        <select value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} style={{ width: 140 }}><option value="">All hosts</option>{hosts.map((h) => <option key={h}>{h}</option>)}</select>
-        <select value={f.tool} onChange={(e) => setF({ ...f, tool: e.target.value })} style={{ width: 120 }}><option value="">All tools</option><option value="exec">exec</option><option value="shell">shell</option><option value="sftp">sftp</option></select>
+        <select value={f.host} onChange={(e) => setF({ ...f, host: e.target.value })} style={{ width: 140 }}><option value="">All {noun}s</option>{hosts.map((h) => <option key={h}>{h}</option>)}</select>
+        <select value={f.tool} onChange={(e) => setF({ ...f, tool: e.target.value })} style={{ width: 120 }}><option value="">All tools</option>{tools.map((t) => <option key={t} value={t}>{t}</option>)}</select>
         <select value={f.server} onChange={(e) => setF({ ...f, server: e.target.value })} style={{ width: 160 }}><option value="">All servers</option>{servers?.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
         <input type="text" placeholder="Search command or agent…" value={f.q} onChange={(e) => setF({ ...f, q: e.target.value })} style={{ width: 220 }} />
       </div>
       {error && <Alert kind="err">{error}</Alert>}
       <div style={{ overflowX: 'auto' }}>
       <table>
-        <thead><tr><th>Time</th><th>Server / agent</th><th>Host</th><th>Tool</th><th>Command</th><th>Access</th><th>Result</th><th></th></tr></thead>
+        <thead><tr><th>Time</th><th>Server / agent</th><th style={{ textTransform: 'capitalize' }}>{noun}</th><th>Tool</th><th>Command</th><th>Access</th><th>Result</th><th></th></tr></thead>
         <tbody>
           {rows.map((r) => {
             const cmd = isCmd(r.tool)
@@ -318,7 +336,7 @@ function CommandLog({ state, hosts, onRule }: { state: { policy: Policy; rules: 
             const progs = r.programs ?? []
             return <tr key={r.id} className="log-row">
               <td className="ts">{fmt(r.ts)}</td>
-              <td className="small" style={{ whiteSpace: 'nowrap' }}>{sname(r.server_id)}{r.instance !== 'ssh' ? `/${r.instance}` : ''}<div className="muted">{r.principal ?? '—'}</div></td>
+              <td className="small" style={{ whiteSpace: 'nowrap' }}>{sname(r.server_id)}{r.instance !== plugin ? `/${r.instance}` : ''}<div className="muted">{r.principal ?? '—'}</div></td>
               <td className="small">{r.host}</td>
               <td><Badge kind={r.tool === 'sftp_write' ? 'warn' : r.tool.startsWith('sftp') ? 'info' : undefined}>{r.tool}</Badge></td>
               <td className="mono" style={{ width: '100%', minWidth: 360 }} title={r.command}><div style={{ overflowWrap: 'anywhere', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{r.command}</div></td>

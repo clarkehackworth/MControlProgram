@@ -17,6 +17,10 @@ services:
       # - /home/you/.docker:/home/you/.docker:ro
       # - /home/you/.config/sandboxes:/home/you/.config/sandboxes
       # - /home/you/.config/com.docker.sandboxes:/home/you/.config/com.docker.sandboxes
+      # adb plugin, USB devices: pass the USB bus through (the container user needs access to the device nodes,
+      # e.g. a udev rule with MODE="0666" for the phone's vendor). Or leave this out and set the plugin's
+      # "adb server socket" to tcp:<docker host>:5037 with `adb -a nodaemon server` running on the host.
+      # - /dev/bus/usb:/dev/bus/usb
     environment:
       # Optional. If unset, /data/master.key is generated on first run; keep it with the DB.
       # MCONTROLPROGRAM_MASTER_KEY:

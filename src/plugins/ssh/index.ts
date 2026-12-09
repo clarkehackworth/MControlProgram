@@ -332,6 +332,8 @@ export interface SshApi {
   spawn(host: string, cmd: string, log: PluginContext['log']): Promise<Proc>;
   /** `ssh -L` to remoteHost:remotePort as seen from `host`; see openTunnel. */
   openTunnel(host: string, remoteHost: string, remotePort: number, log: PluginContext['log']): Promise<{ port: number; close(): void }>;
+  /** The command rule engine (shell-line parser, block/ask/allow rules, default policy, command log) on tables `<prefix>_*` (since 0.2.4). */
+  commandRuleStore: typeof cmdRules.commandRuleStore;
 }
 let host: PluginHost;
 const pinnedHost = (name: string) => {
@@ -346,10 +348,11 @@ const api: SshApi = {
   exec: (name, cmd, log, input) => { const { h, g } = pinnedHost(name); return execPooled(h, g, cmd, log, input); },
   spawn: (name, cmd, log) => { const { h, g } = pinnedHost(name); return spawnOn(h, g, cmd, log); },
   openTunnel: (name, rh, rp, log) => { const { h, g } = pinnedHost(name); return openTunnel(h, g, rh, rp, log); },
+  commandRuleStore: cmdRules.commandRuleStore,
 };
 
 const plugin: MControlProgramPlugin = {
-  id: 'ssh', name: 'SSH', version: '0.2.3', navOrder: 10,
+  id: 'ssh', name: 'SSH', version: '0.2.4', navOrder: 10,
   api,
   init(h) { host = h; cmdRules.init(h); },
   description: 'Execute commands, run persistent shells, and transfer files over SSH on admin-configured hosts.',

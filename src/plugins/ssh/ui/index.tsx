@@ -6,11 +6,13 @@ import SshDeleteHost from './SshDeleteHost'
 import SshPublicKey from './SshPublicKey'
 
 /** Prefill for the rule dialog from an ask: block the programs; allow the narrowest thing that lets this line run (written files may still need their own rule). */
-function sshTarget(s: any, action: 'allow' | 'block') {
+export function sshTarget(s: any, action: 'allow' | 'block') {
   const progs: string[] = s.programs ?? []
   if (action === 'allow' && s.single) return { action, kind: 'prefix' as const, value: s.single as string, host: s.host, command: s.command }
   return { action, kind: progs.length ? 'program' as const : 'prefix' as const, value: progs.join(' ') || s.command, host: s.host, command: s.command }
 }
+
+export { default as Commands, SshRuleDialog, type CommandsCfg } from './SshCommands'
 
 const ui: PluginUi = {
   Page: ({ plugin }) => <SshCommands hosts={((plugin.globalConfig?.hosts ?? []) as { name: string }[]).map((h) => h.name)} />,

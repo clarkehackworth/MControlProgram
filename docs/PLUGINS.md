@@ -191,7 +191,7 @@ export default {
 - Built-in providers: `mcp@0.2.0` exposes `McpApi` (`toolRuleStore(db, prefix, { defaultPolicy })`: per-group, per-tool allow/ask/deny rules, a default policy, a call log and `gate()`, in the caller's own `<prefix>_rules` / `_tools` / `_policy` / `_calls` tables, with the admin actions; its UI exports the `ToolRules` panel). git uses it. `web@0.2.0` exposes `WebApi`, its URL rule engine (`ruleStore(db, prefix)` keeps a separate
   rule list in the caller's own `<prefix>_blocks` / `<prefix>_policy` tables, with the admin actions the rules
   UI uses, including `check` for server-side verdicts; plus `verdict`, `ruleMatches`, `normalizeBlock`).
-  browserpaw keeps its browser list this way. `ssh@0.2.2` exposes `SshApi` (`hostNames`, `exec` (optional stdin `input` since 0.2.1), `spawn` (streaming binary stdin/stdout, since 0.2.2), `openTunnel`). It only works with hosts that have a pinned host key. Hosts with auth `native` need no pin: they run on the MControlProgram machine itself (exec and shells via the local shell, SFTP via the local filesystem, `openTunnel` returns the port as is). Agents given a native host get this machine's privileges, including MControlProgram's own data, so restrict it with command patterns and an SFTP root. Shells have no pty.
+  browserpaw keeps its browser list this way. `ssh@0.2.2` exposes `SshApi` (`hostNames`, `exec` (optional stdin `input` since 0.2.1), `spawn` (streaming binary stdin/stdout, since 0.2.2), `openTunnel`, and since 0.2.4 `commandRuleStore(getDb, prefix)`: the command rule engine, policy and log on your own `<prefix>_*` tables; the ssh UI exports its `Commands` panel and `SshRuleDialog` to drive it, as the adb plugin does). Exec, spawn and tunnels only work with hosts that have a pinned host key. Hosts with auth `native` need no pin: they run on the MControlProgram machine itself (exec and shells via the local shell, SFTP via the local filesystem, `openTunnel` returns the port as is). Agents given a native host get this machine's privileges, including MControlProgram's own data, so restrict it with command patterns and an SFTP root. Shells have no pty.
 - An inventory field can offer another plugin's inventory as a dropdown with `'x-options-from': '<pluginId>:<key>'`, for example `'ssh:hosts'`.
 - The "Used by" column (server toggles + Pair server) appears only on inventories that an instance config selects from (`x-options-from`). An inventory that other inventory items point at by name can say so with `'x-referenced-by': { inventory, field, title }`; its table then lists those items instead (and the delete confirmation warns about them).
 - `x-no-column: true` on an inventory field keeps it in the edit form but out of the table.
@@ -322,6 +322,22 @@ When MControlProgram runs in a container on the Docker host, mount sbx into it a
 The container user must match the uid that owns those files (the image runs as 1000). See the commented lines in `docker-compose.yml`. Anyone with access to these mounts controls all of that user's sandboxes.
 
 The plugin page shows, for the host selected in the hosts table (click a row): the sandboxes (status, ports, workspaces; create, start, stop, remove), an expandable row per sandbox (run a command, publish/unpublish ports), the policy in two tabs: Network (add allow/deny rules globally or for the selected sandbox, remove rules, check a host or URL) and Filesystem (read-only: which host paths may be mounted; sbx has no CLI to change them) and the network log (allowed and blocked connections, with **Allow host** on blocked ones). It runs the agent tools through the hidden `call` global action, so it applies the same workspace-root checks but not the server's Tool rules.
+
+## Built-in: adb (Android)
+
+Runs the `adb` client (in the Docker image; set **adb binary** otherwise). Depends on `ssh@^0.2.4` for its command rule engine. **Android devices** are the inventory: `usb` devices by serial, `tcp` devices (Wi-Fi or any network) by host + port. `adb connect` runs before each call to a tcp device, so dropped Wi-Fi connections come back on their own.
+
+Adding devices:
+- **Detect / connect** lists what the adb server sees (`adb devices -l`) with one-click Add (USB autodetect).
+- **Wi-Fi, Android 11+**: Developer options → Wireless debugging. Enter its IP address & port; to pair, also the pairing port + code from "Pair device with pairing code" (`adb pair`, then `adb connect`).
+- **Wi-Fi, older devices** (or any USB device): **Switch to Wi-Fi** on a USB device's row runs `adb tcpip 5555`, finds its wlan0 address and re-saves it as a tcp device under the same name. It lasts until the device reboots.
+- **Test connection** reads the model and Android version.
+
+A server we start keeps its `adbkey` under `<data dir>/adb/.android`, so devices stay authorized across container rebuilds. In a container, either pass `/dev/bus/usb` through or set **adb server socket** to `tcp:<host>:5037` and run `adb -a nodaemon server` on the machine the phones are plugged into (that server's port is unauthenticated: keep it on a trusted network).
+
+Tools: `list_devices`, `shell` (`adb shell`, exit code returned), `screenshot` (PNG), `read_file` (checked as `cat 'path'`), `write_file` (checked as `cat > 'path'`).
+
+**Permissions.** Agents reach a device only through `adb shell` and `screencap`. adb's host-side commands (push/pull of host paths, forward/reverse, install from host files, root/remount, tcpip, sideload, backup) are not exposed. Everything done on the device (`pm`, `am`, `input`, `settings`, `svc`, `reboot`, `su`…) is a shell command, checked exactly like ssh's: the same parser (pipes, `&&`, `$( )`, `sh -c "…"`), block / ask / allow rules by program, prefix, regex or written path (all devices or one), a default policy (new installs: ask) and a command log, kept in adb's own `adb_*` tables. Then come each device's own allow / deny / ask patterns and its file and screenshot switches. The plugin page has **Permission sets** that add groups of rules in one click: *Inspect (read-only)*, *UI automation*, *App management* (allow) and *Ask before risky commands* (su, reboot, setprop, rm, svc, `settings put`…). Under deny by default, a write rule is needed for `write_file` paths.
 
 ## Built-in: git
 
