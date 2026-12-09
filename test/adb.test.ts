@@ -9,7 +9,8 @@ import Database from 'better-sqlite3';
 const { default: plugin, parseDevices, checkCommand, serialOf, PRESETS } = await import('../src/plugins/adb/index.js');
 const { commandRuleStore } = await import('../src/plugins/ssh/rules.js');
 const db = new Database(':memory:');
-plugin.init!({ dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'adb-data-')), db, dep: () => ({ commandRuleStore }) } as any);
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-data-'));
+plugin.init!({ dataDir, db, dep: () => ({ commandRuleStore }) } as any);
 const act = (k: string, p: any = {}) => plugin.globalActions![k]!.run(p, {} as any) as Promise<any>;
 await act('set_policy', { policy: 'allow' });
 
@@ -41,13 +42,16 @@ case "$*" in
   "connect "*) echo "already connected to $2";;
   "devices -l") printf 'List of devices attached\\nSER1 device usb:1 model:M\\n';;
   *"shell cat > "*) cat >> ${dir}/calls.log;;
+  *" install "*) echo Success;;
+  *" push "*) ;;
+  *" pull "*) cp /dev/null "$5";;
   *"shell echo hi") echo hi;;
   *"shell false") exit 3;;
 esac
 `, { mode: 0o755 });
   const log = { connection() {}, info() {}, debug() {}, warn() {}, error() {} } as any;
   const devices = [{ name: 'usb1', transport: 'usb', serial: 'SER1' }, { name: 'wifi', transport: 'tcp', host: '10.0.0.2', port: 5555, denyCommands: ['^false'] }];
-  const inst = plugin.create!({ config: { devices: ['usb1', 'wifi'], execTimeoutMs: 5000, maxOutputBytes: 1000 }, pluginConfig: { adbPath: fake, devices }, log } as any) as any;
+  const inst = plugin.create!({ serverId: 's1', instanceName: 'adb', config: { devices: ['usb1', 'wifi'], execTimeoutMs: 5000, maxOutputBytes: 1000, maxStagingMB: 1 }, pluginConfig: { adbPath: fake, devices }, log } as any) as any;
   const call = { log, signal: new AbortController().signal };
   const t = (n: string) => inst.tools.find((x: any) => x.name === n);
 
@@ -67,6 +71,31 @@ esac
     `-s 10.0.0.2:5555 shell cat > '/sdcard/it'\\''s.txt'`,
     'DATAdevices -l', // content has no trailing newline
   ]);
+
+  // staging: upload over http, push/install from it, pull back; names can't escape the directory
+  const { Readable } = await import('node:stream');
+  const hc = { principal: async () => 'p', ask: async () => 'x' } as any;
+  const reply = async (method: string, url: string, body = '') => {
+    const req: any = Readable.from(body ? [Buffer.from(body)] : []); Object.assign(req, { method, url, headers: {} });
+    const res: any = { headersSent: false, writeHead(c: number) { this.code = c; this.headersSent = true; }, end(b?: string) { this.body = b; } };
+    await inst.http(req, res, hc); return res;
+  };
+  assert.equal((await reply('PUT', '/files/a.apk', 'APK')).code, 201);
+  assert.equal((await reply('PUT', '/files/..%2Fx', 'no')).code, 400);
+  assert.equal((await reply('PUT', '/files/big', 'x'.repeat(1048577))).code, 413);
+  assert.deepEqual(JSON.parse((await reply('GET', '/files')).body).map((f: any) => f.name), ['a.apk']);
+  assert.match((await t('push').handler({ device: 'usb1', name: 'a.apk', path: '/sdcard/a.apk' }, call)).content[0].text, /^$/);
+  assert.match((await t('install').handler({ device: 'usb1', name: 'a.apk' }, call)).content[0].text, /Success/);
+  assert.match((await t('push').handler({ device: 'usb1', name: 'nope', path: '/x' }, call)).content[0].text, /not staged/);
+  assert.match((await t('pull').handler({ device: 'usb1', path: '/sdcard/a.apk' }, call)).content[0].text, /staged as a\.apk/);
+  assert.equal((await reply('DELETE', '/files/a.apk')).code, 204);
+  // retention: old staged files are pruned on start
+  await reply('PUT', '/files/old.bin', 'x');
+  const old = path.join(dataDir, 'staging', 's1', 'old.bin'), age = new Date(Date.now() - 4 * 86400_000);
+  fs.utimesSync(old, age, age);
+  await inst.start();
+  inst.stop();
+  assert.equal(fs.existsSync(old), false);
 
   // plugin-wide rules (ssh's engine, adb's own tables): block, then permission sets under deny-by-default, then ask
   await act('rule', { action: 'block', kind: 'program', value: 'rm', host: 'usb1' });

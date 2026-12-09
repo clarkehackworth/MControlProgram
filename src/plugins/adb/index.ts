@@ -2,15 +2,17 @@
  * ADB plugin: Android devices over USB or Wi-Fi/TCP (adb connect, wireless pairing). MControlProgram runs the
  * `adb` client and holds the adb key; agents get shell, screenshots and files on devices the admin configured.
  *
- * Agents only reach the device through `adb shell` (and screencap). adb's host-side commands (push/pull of host
- * paths, forward/reverse, install from host files, root/remount, tcpip, sideload, backup) are never exposed: they act
- * on the MControlProgram machine or adbd itself. On-device actions (pm, am, input, settings, reboot, su…) are shell
+ * Agents only reach the device through `adb shell` (and screencap), plus push/pull/install through a per-server
+ * staging directory that clients fill and read over HTTP (never arbitrary host paths). adb's other host-side commands
+ * (forward/reverse, root/remount, tcpip, sideload, backup) are never exposed: they act on the MControlProgram machine or adbd itself. On-device actions (pm, am, input, settings, reboot, su…) are shell
  * commands, checked by the ssh plugin's command rule engine (own `adb_*` rules, policy and log; see PRESETS).
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { once } from 'node:events';
 import { z } from 'zod';
-import type { MControlProgramPlugin, PluginContext, PluginHost, PluginInstance, PluginActionContext, ToolCallContext } from '../../core/plugin-api.js';
+import type { MControlProgramPlugin, PluginContext, PluginHost, PluginInstance, PluginActionContext, ToolCallContext, HttpContext } from '../../core/plugin-api.js';
 import { text, errorResult, ask, safeRegex } from '../../core/plugin-api.js';
 import type { SshApi } from '../ssh/index.js';
 import type { CommandRuleStore, LogEntry } from '../ssh/rules.js';
@@ -20,7 +22,7 @@ export interface DeviceCfg {
   allowCommands?: string[]; denyCommands?: string[]; askCommands?: string[]; allowFiles?: boolean; allowScreenshot?: boolean;
 }
 export interface GlobalCfg { devices: DeviceCfg[]; adbPath: string; adbServer?: string }
-interface Cfg { devices: string[]; devicesDisabled?: string[]; execTimeoutMs: number; maxOutputBytes: number }
+interface Cfg { devices: string[]; devicesDisabled?: string[]; execTimeoutMs: number; maxOutputBytes: number; maxStagingMB?: number; stagingRetentionDays?: number }
 
 const deviceSchema = {
   type: 'object', required: ['name', 'transport'],
@@ -55,9 +57,13 @@ const configSchema = {
     devicesDisabled: { type: 'array', items: { type: 'string' }, 'x-hidden': true },
     execTimeoutMs: { type: 'integer', title: 'Command timeout (ms)', default: 120000 },
     maxOutputBytes: { type: 'integer', title: 'Max output bytes per call', default: 200000 },
+    stagingRetentionDays: { type: 'number', title: 'Staged file retention (days)', default: 3, description: 'Staged files older than this are deleted (0 = keep forever)' },
+    maxStagingMB: { type: 'integer', title: 'Max staged file size (MB)', default: 512, description: 'Largest file a client may upload to the staging directory' },
   },
 };
 
+/** Staging file names: one flat directory, no separators, no leading dot. */
+export const STAGE_NAME = /^\w[\w.@+-]{0,127}$/;
 export const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 export const serialOf = (d: DeviceCfg) => (d.transport === 'tcp' ? `${d.host}:${d.port ?? 5555}` : d.serial ?? '');
 /** One-click permission sets: rules added to the adb command rules (block > ask > allow, like ssh). */
@@ -141,7 +147,7 @@ const plugin: MControlProgramPlugin = {
   init(h) { host = h; fs.mkdirSync(h.dataDir, { recursive: true }); rules = h.dep<SshApi>('ssh').commandRuleStore(() => h.db, 'adb'); },
   onRenamed: (key, from, to) => { if (key === 'devices') rules.renameHost(from, to); },
   configSchema,
-  defaultConfig: { devices: [], execTimeoutMs: 120000, maxOutputBytes: 200000 },
+  defaultConfig: { devices: [], execTimeoutMs: 120000, maxOutputBytes: 200000, maxStagingMB: 512, stagingRetentionDays: 3 },
   globalConfigSchema,
   defaultGlobalConfig: { devices: [], adbPath: 'adb' },
 
@@ -250,20 +256,63 @@ const plugin: MControlProgramPlugin = {
       catch (e) { log({ host: d.name, tool, command: cmd, blocked: `awaiting approval: ${reason}` }, c); throw e; }
     };
     /** A rule-checked, logged `adb shell` line. */
-    const shell = async (d: DeviceCfg, tool: string, line: string, c: ToolCallContext, o: { input?: string; timeoutMs?: number } = {}) => {
+    const shell = async (d: DeviceCfg, tool: string, line: string, c: ToolCallContext, o: { input?: string; timeoutMs?: number; args?: string[] } = {}) => {
       const allowedBy = await admit(d, tool, line, c);
       c.log.connection(`adb ${tool} ${d.name}: ${line.slice(0, 200)}`, undefined, c.sessionId);
       const t0 = Date.now();
       try {
-        const r = await onDevice(g, d, ['shell', line], { input: o.input, timeoutMs: o.timeoutMs ?? cfg.execTimeoutMs, signal: c.signal });
+        const r = await onDevice(g, d, o.args ?? ['shell', line], { input: o.input, timeoutMs: o.timeoutMs ?? cfg.execTimeoutMs, signal: c.signal });
         log({ host: d.name, tool, command: line, allowedBy, exitCode: r.code, ms: Date.now() - t0 }, c);
         return r;
       } catch (e) { log({ host: d.name, tool, command: line, allowedBy, error: (e as Error).message, ms: Date.now() - t0 }, c); throw e; }
     };
+    // ---- staging: <data dir>/staging/<server id>, flat, filled and read by clients over HTTP ----
+    const stageDir = path.join(host!.dataDir, 'staging', ctx.serverId);
+    fs.mkdirSync(stageDir, { recursive: true });
+    const maxStage = (cfg.maxStagingMB ?? 512) * 1048576;
+    const prefix = ctx.instanceName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const stageName = (n: string) => { if (!STAGE_NAME.test(n)) throw new Error('staging names are plain file names: letters, digits, . _ - @ +'); return n; };
+    const stagePath = (n: string) => path.join(stageDir, stageName(n));
+    const stageUrl = (n: string) => `${(ctx.serverUrl?.() ?? '').replace(/\/$/, '')}/plugins/${prefix}/files/${n}`;
+    const staged = () => fs.readdirSync(stageDir).filter((n) => STAGE_NAME.test(n)).flatMap((n) => { const st = fs.statSync(path.join(stageDir, n)); return st.isFile() ? [{ name: n, bytes: st.size, modified: st.mtime.toISOString(), url: stageUrl(n) }] : []; });
+    /** `PUT|GET|DELETE /files/<name>`, `GET /files`: same bearer token as the MCP endpoint. */
+    const http = async (req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse, hc: HttpContext) => {
+      const fail = (code: number, msg: string) => { if (!res.headersSent) res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end(`${msg}\n`); };
+      const m = /^\/files(?:\/([^/?]*))?(?:\?.*)?$/.exec(req.url ?? '');
+      if (!m) return fail(404, 'not found');
+      if (!(await hc.principal(req))) return fail(401, 'missing or invalid bearer token');
+      if (m[1] === undefined) { if (req.method !== 'GET') return fail(405, 'method not allowed'); res.writeHead(200, { 'Content-Type': 'application/json' }); return void res.end(JSON.stringify(staged())); }
+      let file: string;
+      try { file = stagePath(decodeURIComponent(m[1])); } catch (e) { return fail(400, (e as Error).message); }
+      if (req.method === 'GET') {
+        if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return fail(404, 'no such staged file');
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': fs.statSync(file).size });
+        return void fs.createReadStream(file).pipe(res);
+      }
+      if (req.method === 'DELETE') { fs.rmSync(file, { recursive: true, force: true }); return fail(204, ''); }
+      if (req.method !== 'PUT') return fail(405, 'method not allowed');
+      const tmp = path.join(stageDir, `.${path.basename(file)}.part`);
+      const out = fs.createWriteStream(tmp);
+      let n = 0;
+      try {
+        for await (const c of req) { n += (c as Buffer).length; if (n > maxStage) { out.destroy(); fs.rmSync(tmp, { force: true }); return fail(413, `file is over ${cfg.maxStagingMB ?? 512} MB`); } if (!out.write(c)) await once(out, 'drain'); }
+        out.end(); await once(out, 'finish');
+        fs.renameSync(tmp, file);
+      } catch (e) { out.destroy(); fs.rmSync(tmp, { force: true }); return fail(500, (e as Error).message); }
+      ctx.log.info(`adb staging: ${path.basename(file)} uploaded (${n} bytes)`);
+      res.writeHead(201, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ name: path.basename(file), bytes: n }));
+    };
+    /** Delete staged files (and stale partial uploads) not modified within the retention period. */
+    const pruneStaging = () => {
+      const days = cfg.stagingRetentionDays ?? 3; if (!(days > 0)) return;
+      const cutoff = Date.now() - days * 86400_000;
+      for (const n of fs.readdirSync(stageDir)) { const f = path.join(stageDir, n); try { if (fs.statSync(f).mtimeMs < cutoff) fs.rmSync(f, { recursive: true, force: true }); } catch { /* raced with a delete */ } }
+    };
     let pruner: NodeJS.Timeout | undefined;
     return {
-      instructions: 'Android devices via adb. Commands are checked against the administrator\'s rules and may wait for approval. `{prefix}_shell` runs `sh` on the device: use `input tap X Y`, `input text`, `input keyevent`, `am start`, `pm list packages`, `logcat -d -t 200`, `dumpsys`. `{prefix}_screenshot` shows the screen.',
-      start() { pruner = setInterval(() => { try { rules.prune(ctx.global().logRetentionDays); } catch { /* db closed */ } }, 3600_000); pruner.unref?.(); },
+      http,
+      instructions: 'Android devices via adb. Commands are checked against the administrator\'s rules and may wait for approval. `{prefix}_shell` runs `sh` on the device: use `input tap X Y`, `input text`, `input keyevent`, `am start`, `pm list packages`, `logcat -d -t 200`, `dumpsys`. `{prefix}_screenshot` shows the screen. Files and APKs go through a staging directory: upload with `PUT <server url>/plugins/{prefix}/files/<name>` (same bearer token; see `{prefix}_staging`), then `{prefix}_push` or `{prefix}_install`; `{prefix}_pull` copies a device file into staging for `GET` download.',
+      start() { pruneStaging(); pruner = setInterval(() => { try { rules.prune(ctx.global().logRetentionDays); pruneStaging(); } catch { /* db closed */ } }, 3600_000); pruner.unref?.(); },
       stop() { clearInterval(pruner); },
       async status() { return { devices: devices.map((d) => `${d.name} (${serialOf(d)})`) }; },
       tools: [
@@ -324,6 +373,54 @@ const plugin: MControlProgramPlugin = {
               const r = await shell(d, 'write_file', `cat > ${q(path)}`, c, { input: content });
               if (r.code !== 0) throw new Error(r.stderr.trim() || r.stdout.toString().trim() || `exit ${r.code}`);
               return text(`wrote ${Buffer.byteLength(content)} bytes to ${path}`);
+            } catch (e) { return errorResult(e); }
+          },
+        },
+        {
+          name: 'staging', description: 'List files in the staging directory, with their HTTP URLs. Upload with PUT, download with GET, remove with DELETE on <url>/<name> (bearer token as for MCP).',
+          annotations: { readOnlyHint: true },
+          handler: async () => text(JSON.stringify({ upload: stageUrl('<name>'), maxMB: cfg.maxStagingMB ?? 512, files: staged() }, null, 2)),
+        },
+        {
+          name: 'push', description: 'Copy a staged file to a path on a device (adb push). Checked like write_file.', annotations: { destructiveHint: true },
+          inputSchema: { device: deviceArg, name: z.string().describe('Staged file name'), path: z.string().min(1).describe('Destination path on the device') },
+          handler: async ({ device, name, path: dest }, c) => {
+            try {
+              const d = byName(device); filesOk(d);
+              const file = stagePath(name); if (!fs.existsSync(file)) throw new Error(`"${name}" is not staged`);
+              const r = await shell(d, 'push', `cat > ${q(dest)}`, c, { args: ['push', file, dest] });
+              const out = (r.stdout.toString() + r.stderr).trim();
+              if (r.code !== 0) throw new Error(out || `exit ${r.code}`);
+              return text(out);
+            } catch (e) { return errorResult(e); }
+          },
+        },
+        {
+          name: 'pull', description: 'Copy a file from a device into the staging directory (adb pull), to download over HTTP. Checked like read_file.',
+          inputSchema: { device: deviceArg, path: z.string().min(1).describe('File path on the device'), name: z.string().optional().describe('Staged name (default: the file\'s name)') },
+          handler: async ({ device, path: src, name }, c) => {
+            try {
+              const d = byName(device); filesOk(d);
+              const n = name ?? path.posix.basename(src);
+              const file = stagePath(n);
+              const r = await shell(d, 'pull', `cat ${q(src)}`, c, { args: ['pull', src, file] });
+              if (r.code !== 0) throw new Error((r.stdout.toString() + r.stderr).trim() || `exit ${r.code}`);
+              if (!fs.statSync(file).isFile()) { fs.rmSync(file, { recursive: true, force: true }); throw new Error('only files can be pulled, not directories'); }
+              return text(`staged as ${n} (${fs.statSync(file).size} bytes): ${stageUrl(n)}`);
+            } catch (e) { return errorResult(e); }
+          },
+        },
+        {
+          name: 'install', description: 'Install a staged APK on a device (adb install -r). Checked like `pm install`.', annotations: { destructiveHint: true },
+          inputSchema: { device: deviceArg, name: z.string().describe('Staged .apk file name'), grantPermissions: z.boolean().optional().describe('Grant all runtime permissions (-g)') },
+          handler: async ({ device, name, grantPermissions }, c) => {
+            try {
+              const d = byName(device);
+              const file = stagePath(name); if (!fs.existsSync(file)) throw new Error(`"${name}" is not staged`);
+              const r = await shell(d, 'install', `pm install -r${grantPermissions ? ' -g' : ''} ${q(name)}`, c, { args: ['install', '-r', ...(grantPermissions ? ['-g'] : []), file] });
+              const out = (r.stdout.toString() + r.stderr).trim();
+              if (r.code !== 0 || !/\bSuccess\b/.test(out)) throw new Error(out || `exit ${r.code}`);
+              return text(out);
             } catch (e) { return errorResult(e); }
           },
         },
