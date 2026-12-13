@@ -537,4 +537,10 @@ test('a clone removed from the host drops out of the inventory', async () => {
   fs.rmSync(path.join(tmp, 'repos/demo'), { recursive: true });
   assert.deepEqual((await act('scan', { name: 'local' })).removed, ['demo']);
   assert.deepEqual(config.repos, []);
+  // the removed repo leaves the rules panel…
+  assert.ok(!(await act('tool_rules', {})).tools.some((x: any) => x.upstream === 'demo'));
+  // …but its stored rules are kept: re-adding the repo brings them back (the submit_patch deny from above)
+  config.repos = [{ name: 'demo', host: 'local', path: path.join(tmp, 'repos/demo') }];
+  const back = (await act('tool_rules', {})).tools.find((x: any) => x.upstream === 'demo' && x.tool === 'submit_patch');
+  assert.equal(back?.rule, 'deny');
 });

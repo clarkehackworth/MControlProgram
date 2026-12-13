@@ -496,8 +496,16 @@ const plugin: MControlProgramPlugin = {
   globalActions: {
     // the shared rules panel's actions; `rules` exists once init ran
     ...Object.fromEntries((['set_tool_rule', 'set_policy', 'calls', 'clear_calls'] as const).map((k) => [k, { hidden: true, title: k, run: (p: any) => rules.actions[k].run(p) }])),
-    // the feature list is fixed: list it for every repo, so the panel shows repos no server exposes yet
-    tool_rules: { hidden: true, title: 'Tool rules', run: async (_p, a) => { for (const r of withDefaults(a.config).repos) rules.seen(r.name, featureList); return rules.actions.tool_rules.run(); } },
+    // the feature list is fixed: list it for every repo, so the panel shows repos no server exposes yet.
+    // Repos that left the inventory keep their stored rules and tool list (a re-added repo comes back with them),
+    // but stay out of the panel until they are in the inventory again.
+    tool_rules: { hidden: true, title: 'Tool rules', run: async (_p, a) => {
+      const repos = withDefaults(a.config).repos;
+      for (const r of repos) rules.seen(r.name, featureList);
+      const res = await rules.actions.tool_rules.run();
+      const live = new Set(repos.map((r) => r.name));
+      return { ...res, tools: res.tools.filter((t: any) => live.has(t.upstream)) };
+    } },
     setup_host: {
       title: 'Set up host', inventory: 'hosts',
       async run({ name }, a) {
