@@ -22,6 +22,8 @@ export function searchRequest(p: SearchCfg, query: string, count: number): { url
 
 export function searchHits(p: SearchCfg, json: any): Hit[] {
   const rows = p.provider === 'brave' ? json?.web?.results : p.provider === 'serper' ? json?.organic : json?.results;
+  // SearXNG answers 200 with nothing when its engines are blocked: that is a failure, not "no results"
+  if (p.provider === 'searxng' && !rows?.length && json?.unresponsive_engines?.length) throw new Error(`no engine answered (${json.unresponsive_engines.map((e: unknown) => [e].flat().join(': ')).join(', ')})`.slice(0, 300));
   const plain = (s: unknown) => String(s ?? '').replace(/<[^>]{0,200}>/g, '').replace(/\s+/g, ' ').trim();
-  return (Array.isArray(rows) ? rows : []).map((r: any) => ({ title: plain(r.title), url: String(r.url ?? r.link ?? ''), snippet: plain(r.description ?? r.content ?? r.snippet ?? r.highlights?.join(' … ')).slice(0, 600) })).filter((h) => URL.canParse(h.url));
+  return (Array.isArray(rows) ? rows : []).map((r: any) => ({ title: plain(r.title), url: String(r.url ?? r.link ?? ''), snippet: plain(r.description ?? r.content ?? r.snippet ?? r.highlights?.join(' … ')).slice(0, 600) })).filter((h) => /^https?:\/\/[^/]/i.test(h.url) && URL.canParse(h.url)); // SearXNG's Google engine can return "http:///url?…"
 }

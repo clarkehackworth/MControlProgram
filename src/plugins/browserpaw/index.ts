@@ -106,12 +106,20 @@ const DEFAULT_REPO = 'https://github.com/clarkehackworth/browserpaw.git';
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 /** Clone (if absent) and build BrowserPaw on a unix host. Needs git, node and pnpm (or corepack) there. */
-async function installBrowserpaw(ssh: SshApi, h: HostCfg, pf: Platform, log: Log) {
+function installBrowserpaw(ssh: SshApi, h: HostCfg, pf: Platform, log: Log): Promise<void> {
+  // profiles of one host share the checkout: starting several at once must build it once
+  const key = `${h.native ? '' : h.sshHost}|${h.browserpawDir ?? ''}`;
+  let p = installing.get(key);
+  if (!p) installing.set(key, (p = runInstall(ssh, h, pf, log).finally(() => installing.delete(key))));
+  return p;
+}
+const installing = new Map<string, Promise<void>>();
+async function runInstall(ssh: SshApi, h: HostCfg, pf: Platform, log: Log) {
   if (pf.os === 'windows') throw new Error(`host ${h.name}: automatic BrowserPaw install is not supported on Windows; clone and build it there (see INSTALL.md)`);
   const dir = sp((h.browserpawDir || '~/dev/browserpaw').replace(/[\\/]+$/, ''));
   log.info(`browserpaw: cloning/building BrowserPaw on ${h.name} (this can take several minutes)`);
   const script = [
-    'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/share/pnpm"',
+    'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/node/bin:$HOME/.local/bin:$HOME/.local/share/pnpm"',
     // ssh sessions skip the profile, so pick up nvm if it is there
     '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1',
     'set -e',
@@ -194,7 +202,7 @@ function manualInstructions(h: HostCfg, p: ProfileCfg) {
   ].join('');
   const launch = pf.launch({ dir, ext, nativeHost: nh, chromium: ex(x.chromium), extensionId: '' }, { browser: h.browser ?? 'chromium', headless: !!p.headless, extraArgs: p.extraArgs ?? '', proxy: p.proxy?.trim() || undefined, proxyBypass: p.proxyBypass?.trim() || undefined, pwnfoxColor: p.pwnfoxColor || undefined, env: launchEnv(h, pf), task: '' });
   const script = [
-    'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
+    'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/node/bin:$HOME/.local/bin"',
     '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1',
     'set -e',
     `[ -d ${q(bp)}/.git ] || git clone ${q(h.repoUrl || DEFAULT_REPO)} ${q(bp)}`,

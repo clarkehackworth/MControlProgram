@@ -52,7 +52,9 @@ test('search: provider formats', () => {
   assert.deepEqual(searchHits(p('brave'), { web: { results: [{ title: '<b>T</b>', url: hit.url, description: 'S' }] } }), [hit]);
   assert.deepEqual(searchHits(p('serper'), { organic: [{ title: 'T', link: hit.url, snippet: 'S' }] }), [hit]);
   assert.deepEqual(searchHits(p('exa'), { results: [{ title: 'T', url: hit.url, highlights: ['S'] }] }), [hit]);
-  assert.deepEqual(searchHits(p('tavily'), { results: [{ title: 'T', url: 'not a url', content: 'S' }] }), []);
+  assert.deepEqual(searchHits(p('tavily'), { results: [{ title: 'T', url: 'not a url', content: 'S' }, { title: 'T', url: 'http:///url?opi=1', content: 'S' }] }), []);
+  assert.throws(() => searchHits(p('searxng'), { results: [], unresponsive_engines: [['google', 'access denied']] }), /google: access denied/);
+  assert.deepEqual(searchHits(p('searxng'), { results: [], unresponsive_engines: [] }), []);
 });
 
 test('search tool: falls back, hides blocked results, logs without the key', async () => {

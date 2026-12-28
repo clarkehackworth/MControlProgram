@@ -2,7 +2,10 @@
  * Live check of the BrowserPaw plugin against a real browser: two throwaway profiles, URL policy, attribution,
  * restart, every tool once. Not part of `npm test`. Needs a built BrowserPaw checkout:
  *   BROWSERPAW_DIR=~/dev/browserpaw BROWSERPAW_CHROMIUM=/path/to/chromium npx tsx test/browserpaw-live.ts
- * With BROWSERPAW_SSH_PORT and BROWSERPAW_SSH_KEY it reaches the browser over ssh to 127.0.0.1 instead of natively.
+ * With BROWSERPAW_SSH_PORT and BROWSERPAW_SSH_KEY it reaches the browser over ssh instead of natively. For a browser on
+ * another machine also set BROWSERPAW_SSH_HOST (and _USER), BROWSERPAW_PROFILES (a new directory there; you delete it),
+ * BROWSERPAW_SITE=<address>:<port> (where that machine reaches this script's test site) and, to see the windows,
+ * BROWSERPAW_ENV=DISPLAY=:0. BROWSERPAW_REPO is cloned and built there if BROWSERPAW_DIR does not exist.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -28,7 +31,8 @@ const site = http.createServer((req, res) => {
         <input aria-label="Name"><select aria-label="Pick"><option>one<option>two</select><input type="file" aria-label="File"><a href="/child" target="_blank">New tab</a><p style="height:3000px">tall</p>`);
 });
 site.on('upgrade', (req, socket) => { hits.push(`${req.headers.host!.split(':')[0]}${req.url}`); socket.destroy(); });
-await new Promise<void>((r) => site.listen(0, '127.0.0.1', r));
+const [siteHost, sitePort] = (process.env.BROWSERPAW_SITE ?? '127.0.0.1:0').split(':') as [string, string];
+await new Promise<void>((r) => site.listen(Number(sitePort), process.env.BROWSERPAW_SITE ? '0.0.0.0' : '127.0.0.1', r));
 const port = (site.address() as AddressInfo).port;
 const url = (host: string, p: string) => `http://${host}.test:${port}${p}`;
 
@@ -42,14 +46,14 @@ let where: Record<string, unknown> = { native: true };
 if (process.env.BROWSERPAW_SSH_PORT) {
   const { pluginConfig: saved } = await import('../src/core/store.js');
   const ssh = plugins.get('ssh')!;
-  let config: any = { ...ssh.defaultGlobalConfig, hosts: [{ name: 'box', host: '127.0.0.1', port: Number(process.env.BROWSERPAW_SSH_PORT), username: os.userInfo().username, auth: 'key', privateKey: fs.readFileSync(process.env.BROWSERPAW_SSH_KEY!, 'utf8') }] };
+  let config: any = { ...ssh.defaultGlobalConfig, hosts: [{ name: 'box', host: process.env.BROWSERPAW_SSH_HOST ?? '127.0.0.1', port: Number(process.env.BROWSERPAW_SSH_PORT), username: process.env.BROWSERPAW_SSH_USER ?? os.userInfo().username, auth: 'key', privateKey: fs.readFileSync(process.env.BROWSERPAW_SSH_KEY!, 'utf8') }] };
   await ssh.globalActions!.test_host!.run({ name: 'box' }, { get config() { return config; }, setConfig: async (n: any) => { config = n; }, log } as any); // pins the host key
   saved.savePlain('ssh', config);
   where = { sshHost: 'box' };
 }
 const pluginConfig = {
-  hosts: [{ name: 'here', ...where, browserpawDir: process.env.BROWSERPAW_DIR || '~/dev/browserpaw', chromium, profilesDir: path.join(root, 'profiles'), env: '' }],
-  profiles: ['a', 'b'].map((name) => ({ name, host: 'here', headless: true, extraArgs: "--host-resolver-rules='MAP *.test 127.0.0.1'" })),
+  hosts: [{ name: 'here', ...where, browserpawDir: process.env.BROWSERPAW_DIR || '~/dev/browserpaw', chromium, repoUrl: process.env.BROWSERPAW_REPO, profilesDir: process.env.BROWSERPAW_PROFILES ?? path.join(root, 'profiles'), env: process.env.BROWSERPAW_ENV ?? '' }],
+  profiles: ['a', 'b'].map((name) => ({ name, host: 'here', headless: !process.env.BROWSERPAW_ENV, extraArgs: `--host-resolver-rules='MAP *.test ${siteHost}'` })),
   startTimeoutSec: 45, callTimeoutMs: 60_000,
 };
 const action = (id: string, name: string) => (bp.globalActions as any)[id].run({ name }, { config: pluginConfig, log, dep: depResolver(bp), setConfig: async () => {} });
