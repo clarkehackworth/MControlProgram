@@ -6,6 +6,8 @@ import { z } from 'zod';
 import type { MControlProgramPlugin, PluginContext, PluginHost, PluginInstance, ToolCallContext } from '../../core/plugin-api.js';
 import { text, errorResult, ask, effective, safeRegex } from '../../core/plugin-api.js';
 import { ruleStore, ruleMatches, verdict, label, normalizeBlock, canonicalHost } from './url-policy.js';
+import { decodeBody, needsBrowser, readPage } from './page.js';
+import { PROVIDERS, searchHits, searchRequest, type SearchCfg } from './search.js';
 export { ruleMatches, verdict, normalizeBlock, type BlockKind, type RuleAction, type Policy } from './url-policy.js';
 import { createHash } from 'node:crypto';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
@@ -32,7 +34,7 @@ interface CredCfg { name: string; urlPattern: string; type: 'header' | 'basic' |
 interface Cfg {
   allowUrls: string[]; denyUrls: string[]; allowMethods: string[]; blockPrivateNetworks: boolean;
   maxResponseBytes: number; timeoutMs: number; followRedirects: boolean; userAgent: string;
-  defaultHeaders: Record<string, string>; credentials: string[]; credentialsDisabled?: string[]; maxConcurrent: number;
+  defaultHeaders: Record<string, string>; credentials: string[]; credentialsDisabled?: string[]; search: string[]; searchDisabled?: string[]; maxConcurrent: number;
   cookies: boolean; cookieScope: 'principal' | 'session' | 'shared'; cookieIdleSec: number;
 }
 
@@ -55,6 +57,8 @@ const configSchema = {
     cookieIdleSec: { type: 'integer', title: 'Cookie jar idle timeout (seconds)', description: 'Jars unused for this long are discarded. 0 = use the MControlProgram-wide state idle timeout (Settings).', default: 0 },
     credentials: { type: 'array', title: 'Enabled credentials', description: 'Credentials from the plugin inventory to inject on this server. Empty = none.', items: { type: 'string', 'x-options-from': 'credentials' }, 'x-disabled-key': 'credentialsDisabled' },
     credentialsDisabled: { type: 'array', items: { type: 'string' }, 'x-hidden': true },
+    search: { type: 'array', title: 'Search providers', description: 'Gives agents a search tool. Tried in order: the next one is used when one fails. Empty = no search tool.', items: { type: 'string', 'x-options-from': 'search' }, 'x-disabled-key': 'searchDisabled' },
+    searchDisabled: { type: 'array', items: { type: 'string' }, 'x-hidden': true },
   },
 };
 
@@ -73,6 +77,18 @@ const globalConfigSchema = {
           headerName: { type: 'string', title: 'Header / query param name', description: 'For type=header or query' },
           username: { type: 'string', title: 'Username', description: 'For type=basic' },
           secret: { type: 'string', title: 'Secret / token / password', 'x-secret': true },
+        },
+      },
+    },
+    search: {
+      type: 'array', title: 'Search providers', description: 'Web search APIs for the search tool. Agents never see the keys. Instances choose which to enable.',
+      items: {
+        type: 'object', required: ['name', 'provider'],
+        properties: {
+          name: { type: 'string', title: 'Name' },
+          provider: { type: 'string', title: 'Provider', enum: [...PROVIDERS], default: 'brave' },
+          key: { type: 'string', title: 'API key', description: 'Not needed for most SearXNG servers', 'x-secret': true },
+          baseUrl: { type: 'string', title: 'Base URL (SearXNG)', description: 'e.g. http://searxng.lan:8080. Its JSON format must be enabled. May be a private address.' },
         },
       },
     },
@@ -128,16 +144,6 @@ class CookieJar {
 }
 const defaultPath = (p: string) => (p.lastIndexOf('/') <= 0 ? '/' : p.slice(0, p.lastIndexOf('/')));
 
-function htmlToText(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<!--[\s\S]*?-->/gi, '')
-    .replace(/<(br|\/p|\/div|\/h\d|\/li|\/tr)[^>]*>/gi, '\n')
-    .replace(/<a\s[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, (_m, h, t) => `${t.replace(/<[^>]+>/g, '').trim()} (${h})`)
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
 // ---- request log + plugin-wide access rules (own tables: changing rules must not restart instances / drop cookie jars) ----
 let host: PluginHost;
 const store = ruleStore(() => host.db, 'web');
@@ -164,10 +170,10 @@ export type WebApi = typeof api;
 export type { Rule, Verdict, RuleStore } from './url-policy.js';
 
 const plugin: MControlProgramPlugin = {
-  id: 'web', name: 'Web', version: '0.2.0', navOrder: 20,
+  id: 'web', name: 'Web', version: '0.2.1', navOrder: 20,
   api,
   init(h) { host = h; },
-  description: 'HTTP requests and page fetching with URL filtering and server-side credential injection.',
+  description: 'HTTP requests, page fetching and web search with URL filtering and server-side credential injection.',
   configSchema,
   globalConfigSchema,
   globalActions: {
@@ -187,15 +193,16 @@ const plugin: MControlProgramPlugin = {
     ...store.actions,
     clear_requests: { hidden: true, title: 'Clear request log', run: async () => { db().prepare('DELETE FROM web_requests').run(); } },
   },
-  defaultGlobalConfig: { credentials: [] },
+  defaultGlobalConfig: { credentials: [], search: [] },
   defaultConfig: { allowUrls: [], denyUrls: [], allowMethods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'], blockPrivateNetworks: true, followRedirects: true,
-    maxResponseBytes: 1_000_000, timeoutMs: 30000, maxConcurrent: 8, userAgent: 'MControlProgram/0.1 (+mcp-gateway)', defaultHeaders: {}, credentials: [],
+    maxResponseBytes: 1_000_000, timeoutMs: 30000, maxConcurrent: 8, userAgent: 'MControlProgram/0.1 (+mcp-gateway)', defaultHeaders: {}, credentials: [], search: [],
     cookies: true, cookieScope: 'principal', cookieIdleSec: 0 },
 
   create(ctx: PluginContext): PluginInstance {
     const cfg = ctx.config as Cfg;
     const allCreds = ((ctx.pluginConfig.credentials as CredCfg[] | undefined) ?? []);
     const creds = allCreds.filter((c) => (cfg.credentials ?? []).includes(c.name) && !(cfg.credentialsDisabled ?? []).includes(c.name));
+    const searchers = (cfg.search ?? []).filter((n) => !(cfg.searchDisabled ?? []).includes(n)).map((n) => ((ctx.pluginConfig.search as SearchCfg[] | undefined) ?? []).find((p) => p.name === n)).filter((p) => !!p);
     let inflight = 0; let total = 0; let failed = 0;
     const waiters: Array<() => void> = []; // ponytail: FIFO wait for a free slot instead of failing parallel tool calls
     const re = (p: string) => safeRegex(p, 'i');
@@ -380,20 +387,53 @@ const plugin: MControlProgramPlugin = {
           },
         },
         {
-          name: 'fetch_page', description: 'Fetch a web page and return readable text (scripts/styles stripped, links kept as "text (url)").',
+          name: 'fetch_page', description: 'Fetch a web page and return its main content as readable text (navigation, scripts and styles stripped, links kept as "text (url)"). Says so when a page only works in a real browser.',
           annotations: { readOnlyHint: true },
-          inputSchema: { url: z.string().url(), maxChars: z.number().int().positive().optional().default(50000) },
-          handler: async ({ url, maxChars }, c) => {
+          inputSchema: { url: z.string().url(), maxChars: z.number().int().positive().optional().default(50000), full: z.boolean().optional().describe('Return the whole page, including navigation, header and footer') },
+          handler: async ({ url, maxChars, full }, c) => {
             try {
-              const { res, buf, finalUrl } = await doFetch('GET', url, { accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8' }, undefined, c);
+              const { res, buf, truncated, finalUrl } = await doFetch('GET', url, { accept: 'text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,text/plain;q=0.8,*/*;q=0.7' }, undefined, c);
               const ct = res.headers.get('content-type') ?? '';
-              const raw = buf.toString('utf8');
-              const out = /html/.test(ct) ? htmlToText(raw) : raw;
-              const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(raw)?.[1]?.trim();
-              return text(`${title ? `# ${title}\n` : ''}URL: ${finalUrl}\nStatus: ${res.status}\n\n${out.length > maxChars ? out.slice(0, maxChars) + '\n…[truncated]' : out}`, res.status >= 400);
+              const raw = decodeBody(buf, ct);
+              const html = /html/.test(ct);
+              const { title, text: out } = html ? readPage(raw, finalUrl, full) : { title: undefined, text: raw };
+              const why = html ? needsBrowser(res.status, (n) => res.headers.get(n), raw, out) : undefined;
+              const cut = out.length > maxChars;
+              return text(`${title ? `# ${title}\n` : ''}URL: ${finalUrl}\nStatus: ${res.status}\n${why ? `Note: ${why}, so this text is probably incomplete. Open it with a browser tool if you have one.\n` : ''}\n${cut ? out.slice(0, maxChars) : out}${cut || truncated ? '\n…[truncated]' : ''}`, res.status >= 400);
             } catch (e) { failed++; return errorResult(e); }
           },
         },
+        ...(searchers.length ? [{
+          name: 'search', description: 'Search the web. Returns titles, URLs and snippets; read a result with fetch_page.',
+          annotations: { readOnlyHint: true },
+          inputSchema: { query: z.string().min(1).max(400), count: z.number().int().min(1).max(20).optional().default(8) },
+          handler: async ({ query, count }: Record<string, any>, c: ToolCallContext) => {
+            const errors: string[] = [];
+            for (const p of searchers) {
+              // The provider is the admin's own choice, so URL rules and private-network checks don't apply to it; its results are checked below.
+              const t0 = Date.now(); let u: URL | undefined; let status: number | undefined;
+              try {
+                const q = searchRequest(p, query, count);
+                u = new URL(q.url); total++;
+                const res = await fetch(u, { method: q.method, headers: q.headers, body: q.body, redirect: 'error', signal: AbortSignal.any([c.signal, AbortSignal.timeout(cfg.timeoutMs)]) });
+                status = res.status;
+                if (!res.ok) { await res.body?.cancel(); throw new Error(`HTTP ${res.status}`); }
+                const hits = searchHits(p, await res.json());
+                record(q.method, u, { status, ms: Date.now() - t0, allowedBy: `search provider ${p.name}` }, c);
+                const ok = hits.filter((h) => !verdict(new URL(h.url), rules(), policy()).blocked).slice(0, count);
+                const hidden = Math.min(hits.length, count) - ok.length;
+                return text(`${ok.map((h, i) => `${i + 1}. ${h.title}\n   ${h.url}${h.snippet ? `\n   ${h.snippet}` : ''}`).join('\n\n') || 'No results.'}${hidden > 0 ? `\n\n(${hidden} hidden by the administrator's URL policy)` : ''}`);
+              } catch (e) {
+                const cause = (e as Error).cause; const msg = cause instanceof Error ? cause.message : (e as Error).message;
+                if (u) record('GET', u, { status, error: msg, ms: Date.now() - t0 }, c);
+                if (c.signal.aborted) { failed++; return errorResult(e); }
+                errors.push(`${p.name}: ${msg}`);
+              }
+            }
+            failed++;
+            return errorResult(new Error(`search failed (${errors.join('; ')})`));
+          },
+        }] : []),
       ],
     };
   },
