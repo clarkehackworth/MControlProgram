@@ -74,6 +74,10 @@ test('browser URL policy: separate list, RE2 check, push/fail closed, pre-check,
   await assert.rejects(() => policy.prepareCall('p1', 'chrome_navigate', { url: 'https://evil.com/' }, who), /blocked by administrator \(domain: evil.com\)/);
   await assert.rejects(() => policy.prepareCall('p1', 'chrome_navigate', { url: 'file:///etc/passwd' }, who), /scheme: file:/);
   await assert.rejects(() => policy.prepareCall('p1', 'chrome_batch_actions', { steps: [{ action: 'navigate', url: 'ssh://x' }] }, who), /scheme: ssh:/);
+  await assert.rejects(() => policy.prepareCall('p2', 'chrome_handle_download', { directUrl: 'https://evil.com/f' }, who), /domain: evil.com/);
+  await assert.rejects(() => policy.prepareCall('p2', 'chrome_task', { action: 'open', url: 'https://evil.com/' }, who), /domain: evil.com/);
+  await assert.rejects(() => policy.prepareCall('p2', 'chrome_cdp_execute', { method: 'Page.navigate', params: { url: 'https://evil.com/' } }, who), /domain: evil.com/);
+  await policy.prepareCall('p2', 'chrome_network_capture', { action: 'list', url: '/api/' }, who); // a filter, not a URL
   const ok = await policy.prepareCall('p1', 'chrome_navigate', { url: 'back', _meta: { mcp: { principal: 'mallory' } } }, who);
   assert.deepEqual(ok, { url: 'back', _meta: { mcp: { principal: 'alice', sessionId: 's1' } } });
 
@@ -85,7 +89,7 @@ test('browser URL policy: separate list, RE2 check, push/fail closed, pre-check,
   ext.rev = 0;
   await policy.pull('p1', call as any);
   assert.equal(ext.rev, policy.store.rev(), 're-pushed after rev mismatch');
-  const { rows } = await act('requests', { since: 0, until: Date.now() + 5000 });
+  const { rows } = await act('requests', { since: 0, until: Date.now() + 5000, profile: 'p1' });
   assert.deepEqual(rows.map((r: any) => [r.via, r.principal, r.agent_via, r.blocked ?? r.allowed_by]), [
     ['observed', null, null, 'default: allow'],
     ['dnr', 'alice', 'inherited', 'domain: evil.com'],
@@ -94,5 +98,5 @@ test('browser URL policy: separate list, RE2 check, push/fail closed, pre-check,
     ['tool-arg', 'alice', 'tool', 'domain: evil.com'],
   ]);
   await policy.pull('p1', call as any);
-  assert.equal((await act('requests', { since: 0, until: Date.now() + 5000 })).rows.length, 5, 'events are not pulled twice');
+  assert.equal((await act('requests', { since: 0, until: Date.now() + 5000, profile: 'p1' })).rows.length, 5, 'events are not pulled twice');
 });

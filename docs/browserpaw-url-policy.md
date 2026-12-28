@@ -24,9 +24,9 @@ Touches the browserpaw fork (extension + native server) and MControlProgram (`sr
 
 ```
 MControlProgram (owner of rules + log)
-   │  HTTP over the existing ssh tunnel / manual bridge, bearer token
+   │  HTTP over the existing ssh tunnel / manual bridge, bridge token
    ▼
-BrowserPaw native server (fastify, 127.0.0.1:12306-12316)  — stateless relay
+BrowserPaw native host (127.0.0.1:12307-12317)  — stateless relay
    │  native messaging
    ▼
 Extension service worker
@@ -88,13 +88,13 @@ const { profile, _meta: _ignored, ...rest } = args ?? {};
 rest._meta = { mcp: { principal: call.principal ?? null, sessionId: call.sessionId ?? null } };
 ```
 
-This must be **in the arguments**, not `params._meta`. The native server does `rawArgs._meta || params._meta` (`register-tools.ts:172`), so arguments win, and an agent could otherwise spoof the identity. It is only trustworthy because MControlProgram overwrites it and agents can't reach the bridge directly (the bridge token is never exposed).
+This must be **in the arguments**, not `params._meta`. The bridge reads only the arguments' `_meta` (`server/mcp.ts`), and an agent could otherwise spoof the identity. It is only trustworthy because MControlProgram overwrites it and agents can't reach the bridge directly (the bridge token is never exposed).
 
 The tool-arg pre-check and the pulled events both carry `principal`/`session_id`. Optionally add the MCP `clientInfo.name` from the session if `Caller` exposes it later.
 
 ### Tool-argument pre-check
 
-Before forwarding, check URL arguments of known URL-taking tools (`chrome_navigate`, `chrome_network_request`, URLs in `chrome_batch_actions` steps, `chrome_bookmark_add`) with `checkScheme(u, 'browser')` and `verdict()`. On a block, log it (`via='tool-arg'`) with the caller and return a clear error. This gives clean errors; DNR is the actual enforcement.
+Before forwarding, check URL arguments of known URL-taking tools (`chrome_navigate`, `chrome_network_request`, `chrome_handle_download`, `chrome_task`, URLs in `chrome_batch_actions` steps; the list is `URL_TOOLS` in `policy.ts`) with `checkScheme(u, 'browser')` and `verdict()`. On a block, log it (`via='tool-arg'`) with the caller and return a clear error. This gives clean errors; DNR is the actual enforcement.
 
 ### Event pull
 
@@ -202,14 +202,15 @@ State lives in `chrome.storage.session` (survives service-worker restarts, clear
 - Rule storage and admin actions live in `ruleStore(db, prefix)` in `src/plugins/web/url-policy.ts`. The web plugin exposes it as `WebApi`; browserpaw declares `dependencies: { web }` and keeps its list in its own tables (`browserpaw_blocks`/`browserpaw_policy`). `browserVerdict` lives in `src/plugins/browserpaw/policy.ts`. (Originally this was a shared `src/core/url-policy.ts`; moved so plugins only share code through declared dependencies.)
 - Events are cursor-paged by `(epoch, seq)`. A new epoch means the browser restarted, so the cursor resets. The extension drops events once MControlProgram has fetched past them.
 - The startup bootstrap block-all and a policy push are serialized, so a push that arrives during service-worker startup can't be overwritten.
-- The extension's own calls to its bridge (127.0.0.1:12306-12316, initiator = this extension) are exempt from block-all, so health checks keep working while out of sync.
+- The extension's own calls to its bridge (127.0.0.1:12307-12317, initiator = this extension) are exempt from block-all, so health checks keep working while out of sync.
 - The agent-facing tool is `{prefix}_policy`, and the agent instructions say blocked URLs fail and shouldn't be retried.
 - MControlProgram-side code: `src/plugins/browserpaw/policy.ts`. Extension: `entrypoints/background/url-policy.ts`.
 
-## To verify in a real browser (unit-tested with fakes only)
+## To verify in a real browser
 
-- DNR blocks main frame, iframe, fetch from `chrome_javascript`, websocket; `onRuleMatchedDebug` fires (it needs the unpacked extension).
-- Whether DNR applies to requests the extension makes itself (e.g. `chrome_insert_media` fetching from the service worker). The tool-arg pre-check covers that tool's `url` either way.
+`test/browserpaw-live.ts` checks these against a real Chromium: iframe, image, fetch, websocket and scripted navigation blocked and attributed, `directUrl` downloads, a rule change on a running browser, and a browser restart. The rest is unit-tested with fakes only:
+
+- Whether DNR applies to requests the extension makes itself (from the service worker).
 - `onCreatedNavigationTarget` inheritance for `target=_blank` and `window.open`.
 - The nav guard on `file:///` and `view-source:file:///`.
 - Restarting the browser with a stale rev: block-all isn't reinstalled (the stored policy is kept), and MControlProgram re-pushes on the first pull.

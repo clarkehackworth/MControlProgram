@@ -224,14 +224,20 @@ The SSH plugin page has **Command rules** and a **Command log**, like the Web pl
 
 Rules live in their own tables (`ssh_rules`, `ssh_policy`), apply live to every SSH instance without restarts, and only to agent `exec` / `shell_send` (not to `SshApi` calls from other plugins such as browserpaw). Command lines are parsed with tree-sitter-bash (`src/plugins/ssh/shell-parse.ts`) into every command they run: pipelines, lists, subshells, `if`/`for` bodies, `$( )` and backticks, commands behind wrappers (`sudo`, `env`, `xargs`, `timeout`, `find -exec`…), and the contents of `sh -c "…"`, `su -c`, `eval` and `ssh host "…"`, recursively. Output redirects (`>`, `>>`, `&>`) are collected as written files. Rule kinds: **program** (by basename), **prefix** (a command starting with it, whole words), **regex** (each command; block rules also the whole line) and **write** (redirect target path prefix, whole components; `/dev/null` always allowed), each for all hosts or one. Block rules win. Under deny by default every command and written file needs an allow rule, and lines that can't be fully analysed are refused: a program, `-c` script or output file built from `$VAR`/`$( )`, a shell reading commands from stdin or a script file, syntax errors. The host's own `allowCommands` / `denyCommands` patterns are checked after. It's a guardrail, not a sandbox: interpreters (`python -c`, `perl -e`, `node`…), programs that write files themselves (`cp`, `tee`, `sed -i`) and scripts on disk aren't looked into. POSIX shells only; Windows (`cmd`, PowerShell) syntax isn't parsed.
 
+## Built-in: web search and pages
+
+`search` is listed when an instance enables a **Search provider** (Brave, Tavily, Exa, Serper or a SearXNG server) from the plugin's inventory. Providers are tried in order until one answers. Keys stay on the server. The provider itself is the admin's choice, so access rules and the private-network check don't apply to it, but results the rules block are left out, and every search is in the request log.
+
+`fetch_page` returns a page's main content (`full: true` for all of it) and says when the page needs a real browser: a bot check, or content built by JavaScript.
+
 ## Built-in: browserpaw
 
 Runs isolated Chromium profiles with the [BrowserPaw](https://github.com/clarkehackworth/browserpaw) extension on SSH hosts. Admins configure:
 
 - **Browser hosts**: an SSH host from the ssh plugin (with a pinned key), the BrowserPaw checkout and extension dir there, the Chromium binary, the profiles directory and the launch environment (`DISPLAY=:0`). Use **Check host** to verify.
-- **Profiles**: each one is its own `--user-data-dir` with its own logins and its own BrowserPaw bridge. **Set up & start** creates the directory, a per-profile `NativeMessagingHosts/` manifest (allowing only the extension's id), and a host wrapper that sets the tool profile. It then launches Chromium with `--load-extension` and caches the tool list.
+- **Profiles**: each one is its own `--user-data-dir` with its own logins and its own BrowserPaw bridge. **Set up & start** creates the directory, a per-profile `NativeMessagingHosts/` manifest (allowing only the extension's id), and a host wrapper that gives the profile its own BrowserPaw home (`<profile>/browserpaw`, with its bridge token). It then launches Chromium with `--load-extension` and caches the tool list.
 
-When an agent calls a tool, the plugin finds the profile's bridge: it is the listening process whose ancestor is that profile's Chromium, found with `ps` and `ss`. The plugin tunnels to the bridge with ssh `forwardOut` and forwards the call with the bridge's bearer token. If the profile isn't running, it starts it first (when "Start on demand" is on). Each profile can set a **Proxy server** (Chromium `--proxy-server`, e.g. `socks5://host:1080`) and a **bypass list**. It applies when the browser starts, so stop and restart the profile after changing it. Proxy credentials aren't supported. Agents get the BrowserPaw tools plus `profiles`. When more than one profile is exposed, every tool requires a `profile` argument. Agents never see SSH, ports or the token. Hide risky tools with the instance's expose/hide lists, or set them to ask or deny in the server's Tool rules (`chrome_javascript`, cookies, network capture).
+When an agent calls a tool, the plugin finds the profile's bridge: it is the listening process whose ancestor is that profile's Chromium, found with `ps` and `ss`. The plugin tunnels to the bridge with ssh `forwardOut` and forwards the call with the bridge's token. If the profile isn't running, it starts it first (when "Start on demand" is on). Each profile can set a **Proxy server** (Chromium `--proxy-server`, e.g. `socks5://host:1080`) and a **bypass list**. It applies when the browser starts, so stop and restart the profile after changing it. Proxy credentials aren't supported. Agents get the BrowserPaw tools plus `profiles`. When more than one profile is exposed, every tool requires a `profile` argument. Agents never see SSH, ports or the token. Hide risky tools with the instance's expose/hide lists, or set them to ask or deny in the server's Tool rules (`chrome_javascript`, network capture). `chrome_cookies`, `chrome_storage` and `chrome_debug` are hidden unless the instance's expose list names them. Needs the v5 [clarkehackworth/browserpaw](https://github.com/clarkehackworth/browserpaw) fork: upstream has no `/mcp` or URL policy.
 
 The SSH user needs a normal shell, because the plugin runs setup commands as that user. Don't reuse a `command="true"` tunnel-only key for this host.
 
@@ -245,9 +251,9 @@ For a browser on a machine MControlProgram can't ssh to (typically the Docker ho
 
 - **Operating system** (`macos` or `linux`) and **Home directory** (e.g. `/Users/you`), so the generated commands use absolute paths.
 - **Bridge address**: where MControlProgram reaches the bridge. Empty = `host.docker.internal`, which Docker Desktop forwards to the host's loopback. The bridge only listens on `127.0.0.1` there and rejects any other `Host` header, so the plugin sends `Host: 127.0.0.1:<port>` itself.
-- **Bridge token**: `cat ~/.chrome-mcp/bridge-token` on that machine (the file exists after the browser has started once).
+- **Bridge token**: printed by the setup script, and kept in `<profiles directory>/bridge-token` on that machine. All profiles of a manual host share it.
 
-Nothing runs automatically. **Set up & start** on a profile shows steps and a shell script to paste into a terminal on that machine: it clones and builds BrowserPaw if needed, writes the profile's native messaging manifest and launches the browser. After that the plugin finds the bridge by probing ports 12306-12316 (pin one with the profile's **Bridge port** if several profiles run on the host). Stopping is done by closing the browser; "Start on demand" can't launch it, so agents get an error when it isn't running.
+Nothing runs automatically. **Set up & start** on a profile shows steps and a shell script to paste into a terminal on that machine: it clones and builds BrowserPaw if needed, writes the profile's native messaging manifest and launches the browser. After that the plugin finds the bridge by probing ports 12307-12317 (pin one with the profile's **Bridge port** if several profiles run on the host). Stopping is done by closing the browser; "Start on demand" can't launch it, so agents get an error when it isn't running.
 
 **Operating systems.** Each browser host has an **Operating system** setting (`auto`, `linux`, `macos`, `windows`) and a **Browser** setting (`chromium`, `chrome`, `edge`). With `auto`, the plugin runs `uname -s` and falls back to a PowerShell probe; **Check host** shows the result and re-detects. Empty binary, profiles-directory and environment fields use per-OS defaults. The per-OS command sets live in `src/plugins/browserpaw/platform.ts`:
 
@@ -255,7 +261,7 @@ Nothing runs automatically. **Set up & start** on a profile shows steps and a sh
 |---|---|---|---|
 | Remote shell | `sh -c` | `sh -c` | PowerShell (`-EncodedCommand`) |
 | Native messaging | `<profile>/NativeMessagingHosts/` manifest + wrapper | same as Linux | `HKCU\Software\<browser>\NativeMessagingHosts`, one per user, origins merged |
-| Tool profile | set in the wrapper | set in the wrapper | set in the browser's environment |
+| BrowserPaw home | set in the wrapper | set in the wrapper | set in the browser's environment |
 | Launch | `setsid -f` (else `nohup`), `DISPLAY` from env | `open -n -a <App>.app` | scheduled task on the logged-in desktop |
 | Bridge port | `ss` | `lsof` | `Get-NetTCPConnection` |
 

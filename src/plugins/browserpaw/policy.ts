@@ -117,16 +117,21 @@ const forBrowser = () => ({ policy: store.policy() === 'ask' ? 'allow' : store.p
 
 // ---------- tool calls ----------
 
-/** Tools whose `url` / `fileUrl` argument makes the browser load something. (chrome_close_tabs' url is a filter; bookmarks don't load.) */
-const URL_TOOLS = new Set(['chrome_navigate', 'chrome_get_web_content', 'chrome_network_request', 'chrome_upload_file', 'chrome_insert_media', 'chrome_batch_actions']);
+/** Tools whose URL arguments make the browser load something. (chrome_close_tabs' url is a filter; bookmarks don't load.) */
+const URL_TOOLS = new Set(['chrome_navigate', 'chrome_network_request', 'chrome_upload_file', 'chrome_batch_actions', 'chrome_handle_download', 'chrome_task', 'chrome_cdp_execute', 'chrome_console', 'chrome_network_capture']);
+/** Here `url` can also be a filter: check it only if it is an absolute URL. */
+const URL_OR_FILTER = new Set(['chrome_console', 'chrome_network_capture']);
+const URL_KEYS = new Set(['url', 'fileUrl', 'directUrl']);
 function urlArgs(tool: string, args: any): string[] {
   if (!URL_TOOLS.has(tool)) return [];
   const out: string[] = [];
   const walk = (v: any, depth: number) => {
     if (!v || typeof v !== 'object' || depth > 6) return;
     for (const [k, x] of Object.entries(v)) {
-      if ((k === 'url' || k === 'fileUrl') && typeof x === 'string' && x !== 'back' && x !== 'forward') out.push(x);
-      else if (tool === 'chrome_batch_actions') walk(x, depth + 1);
+      if (URL_KEYS.has(k) && typeof x === 'string') {
+        if (x !== 'back' && x !== 'forward' && !(URL_OR_FILTER.has(tool) && !URL.canParse(x))) out.push(x);
+      } else if (typeof x === 'string' && x.startsWith('url:') && tool === 'chrome_network_request') out.push(x.slice(4)); // formData file spec
+      else walk(x, depth + 1);
     }
   };
   walk(args, 0);

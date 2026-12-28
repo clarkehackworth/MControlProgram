@@ -7,7 +7,7 @@
  *   - a native messaging registration admitting only the BrowserPaw extension id (per profile on
  *     Linux/macOS, per user in HKCU on Windows; see platform.ts);
  *   - the browser launched with --load-extension. The extension starts BrowserPaw's bridge, which binds a
- *     free port in 127.0.0.1:12306-12316, authenticated by the user's ~/.chrome-mcp/bridge-token.
+ *     free port in 127.0.0.1:12307-12317, authenticated by a token in the profile's BrowserPaw home.
  * MControlProgram finds the listening bridge whose process descends from the profile's browser, tunnels to
  * it with ssh `forwardOut`, and talks MCP over the tunnel. Agents never see SSH, ports or the bridge token.
  */
@@ -22,12 +22,12 @@ import type { MControlProgramPlugin, PluginContext, PluginHost, PluginInstance, 
 import { text, errorResult, effective } from '../../core/plugin-api.js';
 import type { SshApi } from '../ssh/index.js';
 import { PWNFOX_COLORS, type PwnfoxColor } from './pwnfox.js';
-import { HOST_NAME, platforms, kv, parseStatus, osFromUname, PROBE_UNIX, PROBE_WINDOWS, type Os, type Browser, type Platform, type Resolved, type Status } from './platform.js';
+import { BRIDGE_PORTS, HOME, HOST_NAME, platforms, kv, parseStatus, osFromUname, PROBE_UNIX, PROBE_WINDOWS, type Os, type Browser, type Platform, type Resolved, type Status } from './platform.js';
 export { parseStatus, sp } from './platform.js';
 import { sp } from './platform.js';
 
 interface HostCfg { name: string; sshHost: string; os?: Os | 'auto'; browser?: Browser; description?: string; browserpawDir?: string; native?: boolean; manual?: boolean; homeDir?: string; bridgeHost?: string; bridgeToken?: string; repoUrl?: string; extensionDir?: string; chromium?: string; profilesDir?: string; env?: string }
-interface ProfileCfg { name: string; host: string; description?: string; bridgePort?: number; toolProfile?: 'core' | 'full' | 'crawl'; headless?: boolean; autoStart?: boolean; proxy?: string; proxyBypass?: string; pwnfoxColor?: PwnfoxColor; extraArgs?: string }
+interface ProfileCfg { name: string; host: string; description?: string; bridgePort?: number; headless?: boolean; autoStart?: boolean; proxy?: string; proxyBypass?: string; pwnfoxColor?: PwnfoxColor; extraArgs?: string }
 interface GlobalCfg { hosts: HostCfg[]; profiles: ProfileCfg[]; startTimeoutSec: number; callTimeoutMs: number }
 interface Cfg { profiles: string[]; profilesDisabled?: string[]; allowTools: string[]; denyTools: string[]; idleDisconnectSec: number }
 type Log = PluginContext['log'];
@@ -117,6 +117,8 @@ async function installBrowserpaw(ssh: SshApi, h: HostCfg, pf: Platform, log: Log
     'set -e',
     `[ -d ${dir}/.git ] || { mkdir -p ${dir} && git clone ${q(h.repoUrl || DEFAULT_REPO)} ${dir}; }`,
     `cd ${dir}`,
+    // a checkout from before BrowserPaw v5 has no /mcp for us
+    '[ -f app/native-server/src/server/mcp.ts ] || git pull --ff-only',
     'command -v pnpm >/dev/null 2>&1 || corepack enable pnpm',
     'pnpm install && pnpm build',
   ].join('\n');
@@ -132,7 +134,7 @@ async function setupProfile(ssh: SshApi, h: HostCfg, p: ProfileCfg, log: Log) {
   if (missing.length) throw new Error(`host ${h.name} (${i.pf.os}) is missing: ${missing.join(', ')}. The build ran but did not produce them, or the paths are wrong; check the host's BrowserPaw checkout/extension dir.`);
   if (!i.dir) throw new Error(`could not create profile dir ${i.paths.profile}`);
   const r = i as typeof i & Resolved;
-  const out = kv((await run(ssh, h, i.pf, i.pf.setup(r, p.name, h.browser ?? 'chromium', p.toolProfile || 'full'), log)).stdout);
+  const out = kv((await run(ssh, h, i.pf, i.pf.setup(r, p.name, h.browser ?? 'chromium'), log)).stdout);
   if (out.done !== '1') throw new Error(`profile setup failed on ${h.name} (${i.pf.os})`);
   if (out.previous && !out.previous.startsWith(r.dir.replace(/[\\/][^\\/]+$/, ''))) log.warn(`browserpaw: replaced native messaging registration ${out.previous} on ${h.name} (its allowed origins were kept)`);
   return r;
@@ -140,15 +142,17 @@ async function setupProfile(ssh: SshApi, h: HostCfg, p: ProfileCfg, log: Log) {
 
 // ---------- manual hosts (no ssh): the user runs the commands, the bridge is reached over plain http ----------
 
-const BRIDGE_PORTS = Array.from({ length: 11 }, (_, k) => 12306 + k);
 const bridgeAddr = (h: HostCfg, port: number) => `http://${h.bridgeHost || 'host.docker.internal'}:${port}`;
 
-/** fetch with a forced Host header (global fetch ignores it). The bridge only accepts a loopback Host. */
-function bridgeFetch(h: HostCfg): typeof fetch {
+/**
+ * fetch with a forced Host header (global fetch ignores it). The bridge only accepts `127.0.0.1:<its own port>`,
+ * which is not what we dial through a tunnel or a remote address.
+ */
+function bridgeFetch(port: number): typeof fetch {
   return ((input: any, init: any = {}) => new Promise<Response>((resolve, reject) => {
     const u = new URL(typeof input === 'string' ? input : input.url ?? String(input));
     const headers = Object.fromEntries(new Headers(init.headers));
-    headers.host = `127.0.0.1:${u.port}`;
+    headers.host = `127.0.0.1:${port}`;
     const req = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, method: init.method ?? 'GET', headers, signal: init.signal }, (res) => {
       const nobody = [204, 205, 304].includes(res.statusCode ?? 0);
       resolve(new Response(nobody ? null : (Readable.toWeb(res) as any), { status: res.statusCode, statusText: res.statusMessage, headers: res.headers as any }));
@@ -159,8 +163,7 @@ function bridgeFetch(h: HostCfg): typeof fetch {
 }
 
 async function manualStatus(h: HostCfg, p: ProfileCfg): Promise<Status> {
-  const f = bridgeFetch(h);
-  const up = await Promise.all((p.bridgePort ? [p.bridgePort] : BRIDGE_PORTS).map((port) => f(`${bridgeAddr(h, port)}/ping`, { signal: AbortSignal.timeout(2000) }).then((r) => r.status < 500 ? port : 0, () => 0)));
+  const up = await Promise.all((p.bridgePort ? [p.bridgePort] : BRIDGE_PORTS).map((port) => bridgeFetch(port)(`${bridgeAddr(h, port)}/ping`, { signal: AbortSignal.timeout(2000) }).then((r) => r.ok ? port : 0, () => 0)));
   const port = up.find(Boolean);
   return port ? { bridge: { pid: 0, port, token: h.bridgeToken ?? '' } } : {};
 }
@@ -177,29 +180,35 @@ function manualInstructions(h: HostCfg, p: ProfileCfg) {
   const bp = ex((h.browserpawDir || '~/dev/browserpaw').replace(/[\\/]+$/, ''));
   const [ext, nh, dir] = [ex(x.ext), ex(x.nativeHost), ex(x.profile!)];
   const node = [
-    'const fs=require("fs"),c=require("crypto"),[ext,d,nh,tp]=process.argv.slice(1);',
+    'const fs=require("fs"),c=require("crypto"),[ext,d,nh]=process.argv.slice(1);',
     'let k;try{k=require(ext+"/manifest.json").key}catch(e){}',
     'const id=[...c.createHash("sha256").update(k?Buffer.from(k,"base64"):Buffer.from(ext)).digest("hex").slice(0,32)].map(x=>String.fromCharCode(97+parseInt(x,16))).join("");',
-    'fs.writeFileSync(d+"/browserpaw-host.sh","#!/bin/sh\\nexport CHROME_MCP_TOOL_PROFILE="+tp+"\\nexec \\""+nh+"\\" \\"$@\\"\\n",{mode:0o700});',
+    `const home=d+"/${HOME}";`,
+    'fs.writeFileSync(d+"/browserpaw-host.sh","#!/bin/sh\\nexport BROWSERPAW_PROFILE_HOME=\\""+home+"\\"\\nexec \\""+nh+"\\" \\"$@\\"\\n",{mode:0o700});',
+    // One token for all profiles of this host, since the host config holds one; keeps the pre-v5 token if there is one.
+    'const p=require("path"),shared=p.join(p.dirname(d),"bridge-token"),old=p.join(require("os").homedir(),".chrome-mcp/bridge-token");',
+    'if(!fs.existsSync(shared))fs.writeFileSync(shared,fs.existsSync(old)?fs.readFileSync(old,"utf8").trim():c.randomBytes(32).toString("hex"),{mode:0o600});',
+    'fs.mkdirSync(home,{recursive:true,mode:0o700});fs.writeFileSync(home+"/token",fs.readFileSync(shared,"utf8").trim(),{mode:0o600});',
+    'console.log("Bridge token: "+fs.readFileSync(shared,"utf8").trim());',
     `fs.writeFileSync(d+"/NativeMessagingHosts/${HOST_NAME}.json",JSON.stringify({name:"${HOST_NAME}",description:"BrowserPaw (MControlProgram profile ${p.name})",path:d+"/browserpaw-host.sh",type:"stdio",allowed_origins:["chrome-extension://"+id+"/"]},null,2),{mode:0o600});`,
   ].join('');
-  const launch = pf.launch({ dir, ext, nativeHost: nh, chromium: ex(x.chromium), extensionId: '' }, { browser: h.browser ?? 'chromium', toolProfile: p.toolProfile || 'full', headless: !!p.headless, extraArgs: p.extraArgs ?? '', proxy: p.proxy?.trim() || undefined, proxyBypass: p.proxyBypass?.trim() || undefined, pwnfoxColor: p.pwnfoxColor || undefined, env: launchEnv(h, pf), task: '' });
+  const launch = pf.launch({ dir, ext, nativeHost: nh, chromium: ex(x.chromium), extensionId: '' }, { browser: h.browser ?? 'chromium', headless: !!p.headless, extraArgs: p.extraArgs ?? '', proxy: p.proxy?.trim() || undefined, proxyBypass: p.proxyBypass?.trim() || undefined, pwnfoxColor: p.pwnfoxColor || undefined, env: launchEnv(h, pf), task: '' });
   const script = [
     'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
     '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1',
     'set -e',
     `[ -d ${q(bp)}/.git ] || git clone ${q(h.repoUrl || DEFAULT_REPO)} ${q(bp)}`,
-    `if [ ! -d ${q(ext)} ] || [ ! -f ${q(nh)} ]; then (cd ${q(bp)} && { command -v pnpm >/dev/null || corepack enable pnpm; } && pnpm install && pnpm build); fi`,
+    `if [ ! -d ${q(ext)} ] || [ ! -f ${q(nh)} ]; then (cd ${q(bp)} && { [ -f app/native-server/src/server/mcp.ts ] || git pull --ff-only; } && { command -v pnpm >/dev/null || corepack enable pnpm; } && pnpm install && pnpm build); fi`,
     `mkdir -p ${q(dir + '/NativeMessagingHosts')}`,
-    `node -e '${node}' ${q(ext)} ${q(dir)} ${q(nh)} ${q(p.toolProfile || 'full')}`,
+    `node -e '${node}' ${q(ext)} ${q(dir)} ${q(nh)}`,
     launch,
   ].join('\n');
   return {
     steps: [
       `1. Open a terminal on ${h.name} (the machine that will show the browser), logged in as the user who should own it. It needs git, node >= 22.6 and ${h.browser ?? 'chromium'} installed.`,
       '2. Paste and run the script below. The first run clones and builds BrowserPaw (several minutes) and then opens the browser; later runs just open it.',
-      '3. First time only: once the browser is open, run `cat ~/.chrome-mcp/bridge-token` in that terminal and paste the result into this host\'s "Bridge token" field.',
-      `4. Press Status here. When the bridge is reachable at ${bridgeAddr(h, p.bridgePort ?? 12306)} (ports 12306-12316) the profile is ready.`,
+      '3. First time only: copy the "Bridge token" the script prints into this host\'s "Bridge token" field.',
+      `4. Press Status here. When the bridge is reachable at ${bridgeAddr(h, p.bridgePort ?? BRIDGE_PORTS[0]!)} (ports 12307-12317) the profile is ready.`,
     ],
     script,
   };
@@ -219,7 +228,7 @@ async function startProfile(ssh: SshApi, h: HostCfg, p: ProfileCfg, timeoutSec: 
   const pf = await platformOf(ssh, h, log);
   if (!st.chromiumPid) {
     const r = await setupProfile(ssh, h, p, log);
-    await run(ssh, h, pf, pf.launch(r, { browser: h.browser ?? 'chromium', toolProfile: p.toolProfile || 'full', headless: !!p.headless, extraArgs: p.extraArgs ?? '', proxy: p.proxy?.trim() || undefined, proxyBypass: p.proxyBypass?.trim() || undefined, pwnfoxColor: p.pwnfoxColor || undefined, env: launchEnv(h, pf), task: `MControlProgram-BrowserPaw-${p.name}` }), log);
+    await run(ssh, h, pf, pf.launch(r, { browser: h.browser ?? 'chromium', headless: !!p.headless, extraArgs: p.extraArgs ?? '', proxy: p.proxy?.trim() || undefined, proxyBypass: p.proxyBypass?.trim() || undefined, pwnfoxColor: p.pwnfoxColor || undefined, env: launchEnv(h, pf), task: `MControlProgram-BrowserPaw-${p.name}` }), log);
     log.info(`browserpaw: launched ${h.browser ?? 'chromium'} for profile ${p.name} on ${h.name} (${pf.os})`);
   }
   for (const until = Date.now() + timeoutSec * 1000; Date.now() < until;) {
@@ -234,8 +243,9 @@ async function startProfile(ssh: SshApi, h: HostCfg, p: ProfileCfg, timeoutSec: 
 // ---------- MCP over the tunnel ----------
 
 /** JSON over the bridge's plain HTTP routes (fork: /url-policy*), same token as /mcp. */
+const tokenHeader = (token: string) => ({ 'x-browserpaw-token': token });
 const bridgeCall = (f: typeof fetch, base: string, token: string): BridgeCall => async (method, path, body) => {
-  const r = await f(`${base}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15_000) });
+  const r = await f(`${base}${path}`, { method, headers: { ...tokenHeader(token), ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15_000) });
   if (r.status === 404) throw new Error('this BrowserPaw build has no URL policy support (needs the clarkehackworth fork; update the checkout and rebuild)');
   return r.json().catch(() => ({ status: 'error', error: `HTTP ${r.status}` }));
 };
@@ -243,22 +253,25 @@ const bridgeCall = (f: typeof fetch, base: string, token: string): BridgeCall =>
 async function connectBridge(ssh: SshApi, h: HostCfg, bridge: NonNullable<Status['bridge']>, log: Log) {
   ssh = via(ssh, h);
   if (h.manual) {
-    if (!bridge.token) throw new Error(`host ${h.name}: set "Bridge token" (run \`cat ~/.chrome-mcp/bridge-token\` on the host)`);
-    const transport = new StreamableHTTPClientTransport(new URL(`${bridgeAddr(h, bridge.port)}/mcp`), { fetch: bridgeFetch(h), requestInit: { headers: { authorization: `Bearer ${bridge.token}` } } });
+    if (!bridge.token) throw new Error(`host ${h.name}: set "Bridge token" (the setup script prints it)`);
+    const transport = new StreamableHTTPClientTransport(new URL(`${bridgeAddr(h, bridge.port)}/mcp`), { fetch: bridgeFetch(bridge.port), requestInit: { headers: tokenHeader(bridge.token) } });
     const client = new Client({ name: 'mcontrolprogram', version: '0.1.0' });
     await client.connect(transport);
-    return { client, call: bridgeCall(bridgeFetch(h), bridgeAddr(h, bridge.port), bridge.token) };
+    return { client, call: bridgeCall(bridgeFetch(bridge.port), bridgeAddr(h, bridge.port), bridge.token) };
   }
   const t = await ssh.openTunnel(h.sshHost, '127.0.0.1', bridge.port, log);
   try {
-    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${t.port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${bridge.token}` } } });
+    const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${t.port}/mcp`), { fetch: bridgeFetch(bridge.port), requestInit: { headers: tokenHeader(bridge.token) } });
     const client = new Client({ name: 'mcontrolprogram', version: '0.1.0' });
     await client.connect(transport);
     const onclose = transport.onclose; // the tunnel lives exactly as long as the transport
     transport.onclose = () => { t.close(); onclose?.(); };
-    return { client, call: bridgeCall(fetch, `http://127.0.0.1:${t.port}`, bridge.token) };
+    return { client, call: bridgeCall(bridgeFetch(bridge.port), `http://127.0.0.1:${t.port}`, bridge.token) };
   } catch (e) { t.close(); throw e; }
 }
+
+/** Read or change site credentials and browser identity: only exposed when an admin lists them. */
+const OPT_IN_TOOLS = new Set(['chrome_cookies', 'chrome_storage', 'chrome_debug']);
 
 /** Tool schemas last seen per profile, so tools are listed without waking a browser. */
 let host: PluginHost;
@@ -284,7 +297,7 @@ const hostSchema = {
     manual: { type: 'boolean', title: 'Manual (no ssh)', description: 'The browser runs on a machine MControlProgram cannot ssh to (e.g. the docker host). You run the setup commands yourself ("Set up & start" shows them) and MControlProgram reaches the BrowserPaw bridge over http at the address below.', default: false },
     homeDir: { type: 'string', title: 'Home directory (manual)', 'x-no-column': true, description: 'Absolute home of the user running the browser, e.g. /Users/you or /home/you. Manual hosts only.' },
     bridgeHost: { type: 'string', title: 'Bridge address (manual)', 'x-no-column': true, description: 'Host the BrowserPaw bridge (127.0.0.1 on the browser machine) is reachable at from MControlProgram. Empty = host.docker.internal (Docker Desktop forwards it to the host loopback).' },
-    bridgeToken: { type: 'string', title: 'Bridge token (manual)', 'x-no-column': true, description: 'Output of `cat ~/.chrome-mcp/bridge-token` on the browser machine (exists after the browser has started once). Manual hosts only.', format: 'password', 'x-secret': true },
+    bridgeToken: { type: 'string', title: 'Bridge token (manual)', 'x-no-column': true, description: 'Printed by the setup script (also in <profiles directory>/bridge-token) on the browser machine (exists after the browser has started once). Manual hosts only.', format: 'password', 'x-secret': true },
     sshHost: { type: 'string', title: 'SSH host', description: 'Host from the SSH plugin inventory (must have a pinned host key). MControlProgram runs setup commands as that user. Not used for manual hosts.', 'x-options-from': 'ssh:hosts' },
     os: { type: 'string', title: 'Operating system', enum: ['auto', 'linux', 'macos', 'windows'], default: 'auto', description: 'auto: detected over ssh (uname, else PowerShell). Windows needs OpenSSH Server and PowerShell; macOS and Linux need sh.' },
     browser: { type: 'string', title: 'Browser', enum: ['chromium', 'chrome', 'edge'], default: 'chromium', description: 'Picks the default binary path and, on Windows, the registry key for native messaging. Branded Chrome/Edge get --disable-features=DisableLoadExtensionCommandLineSwitch so --load-extension still works.' },
@@ -304,8 +317,7 @@ const profileSchema = {
     name: { type: 'string', title: 'Name', description: 'Also the directory name under the host\'s profiles directory', pattern: NAME.source, 'x-pattern-hint': 'letters, digits, _ and -' },
     host: { type: 'string', title: 'Host', 'x-options-from': 'hosts' },
     description: { type: 'string', title: 'Description', description: 'Shown to agents (e.g. which accounts are signed in)' },
-    bridgePort: { type: 'integer', title: 'Bridge port (manual hosts)', description: 'Pin the bridge port (12306-12316) of this profile\'s browser. Empty = the first port that answers, which is only right with one running profile per manual host.', minimum: 12306, maximum: 12316 },
-    toolProfile: { type: 'string', title: 'BrowserPaw tool profile', enum: ['core', 'full', 'crawl'], default: 'full' },
+    bridgePort: { type: 'integer', title: 'Bridge port (manual hosts)', description: 'Pin the bridge port (12307-12317) of this profile\'s browser. Empty = the first port that answers, which is only right with one running profile per manual host.', minimum: 12307, maximum: 12317 },
     headless: { type: 'boolean', title: 'Headless', description: 'No window (human handoff for 2FA/captchas will not be possible)', default: false },
     autoStart: { type: 'boolean', title: 'Start on demand', description: 'Launch Chromium when an agent calls a tool and the profile is not running', default: true },
     proxy: { type: 'string', title: 'Proxy server', description: 'Chromium --proxy-server, e.g. socks5://10.0.0.5:1080, http://proxy.lan:3128, or per-scheme rules like http=p1:3128;https=p2:3128. Empty = the system proxy settings. Applies when the browser starts; use Stop, then start again, after changing it. Credentials are not supported (Chromium ignores user:pass here and would prompt); use an IP-allowlisted proxy or a local unauthenticated forwarder.', pattern: '^[^\\s\'"@]+$', 'x-pattern-hint': 'no spaces, quotes or user:pass@' },
@@ -327,7 +339,7 @@ function lookup(g: GlobalCfg, profile: string) {
 const plugin: MControlProgramPlugin = {
   id: 'browserpaw',
   name: 'BrowserPaw',
-  version: '0.2.0',
+  version: '0.3.0',
   navOrder: 40,
   description: 'Run isolated Chromium profiles with the BrowserPaw extension on SSH hosts and give agents their browser tools. MControlProgram sets up the profiles, launches Chromium and tunnels to the bridge; agents never get SSH access or the bridge token. Hosts without ssh can be "manual": the admin runs the shown setup script and MControlProgram reaches the bridge over http.',
   dependencies: { ssh: '^0.2.0', web: '^0.2.0' },
@@ -349,7 +361,7 @@ const plugin: MControlProgramPlugin = {
       async run({ name }, a: PluginActionContext) {
         const g = a.config as GlobalCfg;
         const h = g.hosts.find((x) => x.name === name); if (!h) throw new Error('unknown host');
-        if (h.manual) { const ok = !!(await manualStatus(h, { name: '', host: h.name })).bridge; return { ok, manual: true, message: ok ? 'a BrowserPaw bridge answers' : `no BrowserPaw bridge answers at ${bridgeAddr(h, 12306)} (ports 12306-12316): start a profile's browser first (see Set up & start)` }; }
+        if (h.manual) { const ok = !!(await manualStatus(h, { name: '', host: h.name })).bridge; return { ok, manual: true, message: ok ? 'a BrowserPaw bridge answers' : `no BrowserPaw bridge answers at ${bridgeAddr(h, BRIDGE_PORTS[0]!)} (ports 12307-12317): start a profile's browser first (see Set up & start)` }; }
         detected.delete(h.sshHost); // re-detect
         const i = await inspect(a.dep<SshApi>('ssh'), h, a.log);
         return { ok: !!(i.ext && i.nativeHost && i.chromium), os: i.pf.os + (h.os && h.os !== 'auto' ? ' (configured)' : ' (detected)'), extension: i.ext ?? `MISSING: ${i.paths.ext}`, extensionId: i.extensionId, nativeHost: i.nativeHost ?? `MISSING: ${i.paths.nativeHost}`, browser: i.chromium ?? `MISSING: ${i.paths.chromium}` };
@@ -399,8 +411,8 @@ const plugin: MControlProgramPlugin = {
     properties: {
       profiles: { type: 'array', title: 'Profiles to expose', description: 'Empty = none.', items: { type: 'string', 'x-options-from': 'profiles' }, 'x-disabled-key': 'profilesDisabled', default: [] },
       profilesDisabled: { type: 'array', items: { type: 'string' }, 'x-hidden': true, default: [] },
-      allowTools: { type: 'array', title: 'Expose only these tools', description: 'BrowserPaw tool names; empty = all. Hidden tools are not listed to agents. To allow, ask or deny calls to exposed tools, use Tool rules on the server.', items: { type: 'string' }, default: [] },
-      denyTools: { type: 'array', title: 'Hide these tools', description: 'Wins over the expose list. e.g. chrome_javascript, chrome_get_cookies, chrome_network_capture', items: { type: 'string' }, default: [] },
+      allowTools: { type: 'array', title: 'Expose only these tools', description: 'BrowserPaw tool names; empty = all except chrome_cookies, chrome_storage and chrome_debug, which must be listed here. Hidden tools are not listed to agents. To allow, ask or deny calls to exposed tools, use Tool rules on the server.', items: { type: 'string' }, default: [] },
+      denyTools: { type: 'array', title: 'Hide these tools', description: 'Wins over the expose list. e.g. chrome_javascript, chrome_history, chrome_network_capture', items: { type: 'string' }, default: [] },
       idleDisconnectSec: { type: 'integer', title: 'Idle disconnect (seconds)', description: 'Close the tunnel after no calls (the browser keeps running). 0 = MControlProgram default', default: 0 },
     },
   },
@@ -420,7 +432,7 @@ const plugin: MControlProgramPlugin = {
     let reaper: NodeJS.Timeout | undefined;
     let puller: NodeJS.Timeout | undefined;
     let unlisten: (() => void) | undefined;
-    const allowed = (tool: string) => !cfg.denyTools.includes(tool) && (cfg.allowTools.length === 0 || cfg.allowTools.includes(tool));
+    const allowed = (tool: string) => !cfg.denyTools.includes(tool) && (cfg.allowTools.length === 0 ? !OPT_IN_TOOLS.has(tool) : cfg.allowTools.includes(tool));
 
     const client = (name: string): Promise<Client> => {
       const c = conns.get(name);
@@ -487,6 +499,10 @@ const plugin: MControlProgramPlugin = {
     function rebuild() {
       const byName = new Map<string, CachedTool>();
       for (const n of names) for (const t of cachedTools(n)) if (!byName.has(t.name) && allowed(t.name)) byName.set(t.name, t);
+      // Tool names change between BrowserPaw versions; a stale name here would silently stop hiding anything.
+      const known = new Set(names.flatMap((n) => cachedTools(n).map((t) => t.name)));
+      const stale = known.size ? [...cfg.denyTools, ...cfg.allowTools].filter((t) => !known.has(t)) : [];
+      if (stale.length) ctx.log.warn(`browserpaw: tools listed in this instance's settings do not exist in the running BrowserPaw: ${stale.join(', ')}`);
       tools.splice(0, tools.length, profilesTool, policyTool, ...[...byName.values()].map((t): ToolDefinition => ({
         name: t.name, title: t.title, description: t.description ?? '', jsonSchema: withProfile(t.inputSchema), annotations: t.annotations,
         async handler(args, call) {
@@ -496,10 +512,14 @@ const plugin: MControlProgramPlugin = {
             const prepared = await policy.prepareCall(name, t.name, rest, call);
             const run = async () => (await (await client(name)).callTool({ name: t.name, arguments: prepared }, undefined, { signal: call.signal, timeout: g.callTimeoutMs })) as unknown as ToolResult;
             try { return await run(); } catch (e) {
-              // The browser (and so its bridge) restarted: our cached MCP session is gone. Reconnect once.
-              if (!/MCP session ID/i.test((e as Error).message)) throw e;
+              // The browser (and so its bridge) restarted: our connection is stale, drop it. Repeat the call only
+              // if it cannot have run: session unknown, nothing listening, or another profile's bridge on that port.
+              const { message, code, cause } = e as Error & { code?: unknown; cause?: { code?: unknown } };
+              const refused = /MCP session ID|ECONNREFUSED/i.test(message) || cause?.code === 'ECONNREFUSED' || code === 401;
+              if (!refused && !/ECONNRESET|socket hang up/i.test(message)) throw e;
               const stale = conns.get(name); conns.delete(name); void stale?.client.close().catch(() => {});
-              ctx.log.info(`browserpaw ${name}: bridge session expired (browser restarted?), reconnecting`);
+              if (!refused) throw e;
+              ctx.log.info(`browserpaw ${name}: bridge connection expired (browser restarted?), reconnecting`);
               return await run();
             }
           } catch (e) { return errorResult(e); }
@@ -514,7 +534,7 @@ const plugin: MControlProgramPlugin = {
 - Every browser tool requires a \`profile\` argument. Call {prefix}_profiles first to see the profiles, which host each runs on, and whether it is running. Stopped profiles may start on demand (the first call can be slow).
 - Typical flow: {prefix}_get_windows_and_tabs, then {prefix}_chrome_navigate {url, background: true}, then {prefix}_chrome_read_dom (numbered elements) or {prefix}_chrome_get_markdown (article text), then act by number with {prefix}_chrome_interact_index / {prefix}_chrome_fill_index.
 - Prefer the numbered tools over CSS selectors; use {prefix}_chrome_batch_actions for 2+ predictable steps.
-- Use screenshots / {prefix}_chrome_computer only for canvas or unlabeled UIs. For CAPTCHA, 2FA or payments, call {prefix}_chrome_request_human_intervention.
+- Use screenshots with {prefix}_chrome_interact_index coordinates only for canvas or unlabeled UIs. For CAPTCHA, 2FA or payments, call {prefix}_chrome_request_human_intervention.
 - Close tabs you opened when done.
 - The administrator's URL policy applies to everything the browser loads (see {prefix}_policy). Blocked URLs fail; tell the user, and don't look for workarounds.`,
       start() {

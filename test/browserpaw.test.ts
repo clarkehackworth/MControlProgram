@@ -77,7 +77,7 @@ test('parseStatus finds the bridge port from ss, tied to the profile chromium by
     `  301   300 node /bp/index.js chrome-extension://abc/`,
     '@@SS@@',
     'LISTEN 0      128          0.0.0.0:22         0.0.0.0:*',
-    'LISTEN 0      511        127.0.0.1:12306      0.0.0.0:*    users:(("node",pid=301,fd=21))',
+    'LISTEN 0      511        127.0.0.1:12308      0.0.0.0:*    users:(("node",pid=301,fd=21))',
     'LISTEN 0      511        127.0.0.1:12307      0.0.0.0:*    users:(("node",pid=201,fd=21))',
     '@@TOKEN@@',
     tok,
@@ -86,7 +86,7 @@ test('parseStatus finds the bridge port from ss, tied to the profile chromium by
   assert.deepEqual(parseStatus(out.replace(tok, 'garbage')), { dir, chromiumPid: 100 });
   assert.deepEqual(parseStatus(`dir=${dir}\n  300 1 chromium --user-data-dir=${dir}-other\n@@SS@@\n\n@@TOKEN@@\n`), { dir });
   assert.deepEqual(parseStatus(''), {});
-  // The bridge's own children (e.g. the local Jev decider on 8009) also descend from chromium: skip them.
+  // Other listeners below chromium are not bridges: skip them.
   const decider = '    LISTEN 0      2048       127.0.0.1:8009       0.0.0.0:*    users:(("python3",pid=202,fd=7))';
   const withDecider = out.replace(`  201   200 node`, `  202   201 python3 -m uvicorn decider.serve:app\n  201   200 node`).replace('@@SS@@\n', `@@SS@@\n${decider.trim()}\n`);
   assert.deepEqual(parseStatus(withDecider), { dir, chromiumPid: 100, bridge: { pid: 201, port: 12307, token: tok } });
@@ -109,7 +109,7 @@ test('parseStatus: macOS lsof and Windows (quoted command line, synthesized sock
     `  511   510 node /bp/index.js chrome-extension://abc/`,
     '@@SS@@',
     'COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME',
-    'node      999 u     21u  IPv4 0x1234      0t0  TCP 127.0.0.1:12306 (LISTEN)',
+    'node      999 u     21u  IPv4 0x1234      0t0  TCP 127.0.0.1:12308 (LISTEN)',
     'node      511 u     21u  IPv4 0x5678      0t0  TCP 127.0.0.1:12309 (LISTEN)',
     '@@TOKEN@@', tok,
   ].join('\n');
@@ -122,7 +122,7 @@ test('parseStatus: macOS lsof and Windows (quoted command line, synthesized sock
     `4100 4000 C:\\Windows\\system32\\cmd.exe /d /s /c "C:\\bp\\run_host.bat chrome-extension://abc/"`,
     `4101 4100 "C:\\node\\node.exe" C:\\bp\\index.js chrome-extension://abc/`,
     '@@SS@@',
-    'LISTEN 127.0.0.1:12306 pid=77',
+    'LISTEN 127.0.0.1:12308 pid=77',
     'LISTEN 127.0.0.1:12311 pid=4101',
     '@@TOKEN@@', tok,
   ].join('\n');
@@ -138,8 +138,8 @@ test('OS detection and Windows quoting helpers', () => {
   // the Windows id hashes UTF-16LE with an upper-case drive letter, so drive case must not matter
   assert.equal(platforms.windows.extensionId('c:\\bp\\ext'), platforms.windows.extensionId('C:\\bp\\ext'));
   assert.notEqual(platforms.windows.extensionId('C:\\bp\\ext'), platforms.linux.extensionId('C:\\bp\\ext'));
-  const w = platforms.windows.launch({ dir: 'C:\\p\\a b', ext: 'C:\\e', extensionId: 'x', nativeHost: 'C:\\n.bat', chromium: 'C:\\Program Files\\c.exe' }, { browser: 'chrome', toolProfile: 'core', headless: false, extraArgs: '', env: [], task: 'T' });
-  assert.match(w, /set "CHROME_MCP_TOOL_PROFILE=core"&& start "" "C:\\Program Files\\c\.exe" --user-data-dir="C:\\p\\a b" --load-extension=C:\\e/);
+  const w = platforms.windows.launch({ dir: 'C:\\p\\a b', ext: 'C:\\e', extensionId: 'x', nativeHost: 'C:\\n.bat', chromium: 'C:\\Program Files\\c.exe' }, { browser: 'chrome', headless: false, extraArgs: '', env: [], task: 'T' });
+  assert.match(w, /set "BROWSERPAW_PROFILE_HOME=C:\\p\\a b\\browserpaw"&& start "" "C:\\Program Files\\c\.exe" --user-data-dir="C:\\p\\a b" --load-extension=C:\\e/);
   assert.match(w, /--disable-features=DisableLoadExtensionCommandLineSwitch/);
   assert.match(platforms.windows.wrap('x'), /^powershell -NoProfile .* -EncodedCommand [A-Za-z0-9+/=]+$/);
 });
@@ -149,23 +149,23 @@ test('POSIX scripts run under sh: inspect, setup, status (linux and macos varian
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bp sh it's-"));
   fs.mkdirSync(path.join(root, 'bp/app/chrome-extension/.output/chrome-mv3'), { recursive: true });
   fs.writeFileSync(path.join(root, 'bp/app/chrome-extension/.output/chrome-mv3/manifest.json'), '{"name":"x"}');
-  fs.mkdirSync(path.join(root, 'bp/app/native-server/dist'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'bp/app/native-server/dist/run_host.sh'), '#!/bin/sh\n');
+  fs.mkdirSync(path.join(root, 'bp/app/native-server/dist/v5'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'bp/app/native-server/dist/v5/run_host.sh'), '#!/bin/sh\n');
   for (const name of ['linux', 'macos'] as const) {
     const pf = platforms[name];
     const sh = (script: string) => execFileSync('/bin/sh', ['-c', script], { env: { ...process.env, HOME: root } }).toString();
     const o = Object.fromEntries(sh(pf.inspect({ ext: '~/bp/app/chrome-extension/.output/chrome-mv3', nativeHost: `~/bp/${pf.nativeHostRel}`, chromium: '/bin/sh', profile: `~/profiles/${name}` })).trim().split('\n').map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
     assert.equal(o.ext, fs.realpathSync(path.join(root, 'bp/app/chrome-extension/.output/chrome-mv3')));
     assert.equal(JSON.parse(Buffer.from(o.manifest!, 'base64').toString()).name, 'x');
-    assert.equal(o.nativehost, fs.realpathSync(path.join(root, 'bp/app/native-server/dist/run_host.sh')));
+    assert.equal(o.nativehost, fs.realpathSync(path.join(root, 'bp/app/native-server/dist/v5/run_host.sh')));
     assert.equal(o.chromium, '/bin/sh');
     assert.equal(o.dir, fs.realpathSync(path.join(root, 'profiles', name)));
     const r = { dir: o.dir!, ext: o.ext!, extensionId: pf.extensionId(o.ext!), nativeHost: o.nativehost!, chromium: o.chromium! };
-    assert.match(sh(pf.setup(r, name, 'chromium', 'crawl')), /done=1/);
-    const m = JSON.parse(fs.readFileSync(path.join(r.dir, 'NativeMessagingHosts/com.chromemcp.nativehost.json'), 'utf8'));
+    assert.match(sh(pf.setup(r, name, 'chromium')), /done=1/);
+    const m = JSON.parse(fs.readFileSync(path.join(r.dir, 'NativeMessagingHosts/com.browserpaw.nativehost.json'), 'utf8'));
     assert.deepEqual(m.allowed_origins, [`chrome-extension://${r.extensionId}/`]);
     assert.equal(m.path, `${r.dir}/browserpaw-host.sh`);
-    assert.match(fs.readFileSync(m.path, 'utf8'), /CHROME_MCP_TOOL_PROFILE='crawl'\nexec '.*run_host\.sh' "\$@"/);
+    assert.match(fs.readFileSync(m.path, 'utf8'), /BROWSERPAW_PROFILE_HOME='.*\/browserpaw'\nexec '.*run_host\.sh' "\$@"/);
     assert.equal(fs.statSync(m.path).mode & 0o777, 0o700);
     const st = parseStatus(sh(pf.status(`~/profiles/${name}`)));
     assert.equal(st.dir, r.dir); assert.equal(st.chromiumPid, undefined); // nothing running
@@ -175,7 +175,7 @@ test('POSIX scripts run under sh: inspect, setup, status (linux and macos varian
 
 test('proxy settings become chromium flags, quoted per OS', async () => {
   const r = { dir: '/p', ext: '/e', extensionId: 'x', nativeHost: '/n', chromium: '/c' };
-  const base = { browser: 'chromium' as const, toolProfile: 'full', headless: false, extraArgs: '', env: [] as [string, string][], task: 'T' };
+  const base = { browser: 'chromium' as const, headless: false, extraArgs: '', env: [] as [string, string][], task: 'T' };
   const l = platforms.linux.launch(r, { ...base, proxy: 'socks5://10.0.0.5:1080', proxyBypass: '*.lan;192.168.0.0/16' });
   assert.match(l, /'--proxy-server=socks5:\/\/10\.0\.0\.5:1080' '--proxy-bypass-list=\*\.lan;192\.168\.0\.0\/16'/);
   assert.doesNotMatch(platforms.linux.launch(r, { ...base, proxyBypass: '*.lan' }), /proxy/); // bypass alone is meaningless
