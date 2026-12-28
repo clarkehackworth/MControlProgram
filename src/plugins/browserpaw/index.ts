@@ -518,7 +518,7 @@ const plugin: MControlProgramPlugin = {
               const refused = /MCP session ID|ECONNREFUSED/i.test(message) || cause?.code === 'ECONNREFUSED' || code === 401;
               if (!refused && !/ECONNRESET|socket hang up/i.test(message)) throw e;
               const stale = conns.get(name); conns.delete(name); void stale?.client.close().catch(() => {});
-              if (!refused) throw e;
+              if (!refused) throw new Error(`the connection to profile ${name}'s browser was lost (browser stopped or restarted?). This call may or may not have run: check the page, then try again`);
               ctx.log.info(`browserpaw ${name}: bridge connection expired (browser restarted?), reconnecting`);
               return await run();
             }

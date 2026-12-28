@@ -1,7 +1,8 @@
 /**
  * Live check of the BrowserPaw plugin against a real browser: two throwaway profiles, URL policy, attribution,
- * restart. Not part of `npm test`. Needs a built BrowserPaw checkout:
+ * restart, every tool once. Not part of `npm test`. Needs a built BrowserPaw checkout:
  *   BROWSERPAW_DIR=~/dev/browserpaw BROWSERPAW_CHROMIUM=/path/to/chromium npx tsx test/browserpaw-live.ts
+ * With BROWSERPAW_SSH_PORT and BROWSERPAW_SSH_KEY it reaches the browser over ssh to 127.0.0.1 instead of natively.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,7 +24,8 @@ const site = http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/html', 'access-control-allow-origin': '*' }).end(req.url === '/mixed'
     ? `<title>mixed</title><h1>Mixed page</h1><iframe src="http://${evil}/frame"></iframe><img src="http://${evil}/img"><script>
         fetch('http://${evil}/fetch').then(() => document.title = 'LEAK', () => {}); new WebSocket('ws://${evil}/ws');</script>`
-    : `<title>${req.url}</title><h1>Hello from ${req.headers.host}</h1><button onclick="document.title='clicked'">Press me</button>`);
+    : `<title>${req.url}</title><h1>Hello from ${req.headers.host}</h1><button onclick="document.title='clicked'">Press me</button>
+        <input aria-label="Name"><select aria-label="Pick"><option>one<option>two</select><input type="file" aria-label="File"><a href="/child" target="_blank">New tab</a><p style="height:3000px">tall</p>`);
 });
 site.on('upgrade', (req, socket) => { hits.push(`${req.headers.host!.split(':')[0]}${req.url}`); socket.destroy(); });
 await new Promise<void>((r) => site.listen(0, '127.0.0.1', r));
@@ -36,8 +38,17 @@ const bp = plugins.get('browserpaw')!;
 const policy = await import('../src/plugins/browserpaw/policy.js');
 const say = (...a: unknown[]) => console.error('   ', ...a);
 const log = { debug() {}, info: say, warn: say, error: say, connection: say } as any;
+let where: Record<string, unknown> = { native: true };
+if (process.env.BROWSERPAW_SSH_PORT) {
+  const { pluginConfig: saved } = await import('../src/core/store.js');
+  const ssh = plugins.get('ssh')!;
+  let config: any = { ...ssh.defaultGlobalConfig, hosts: [{ name: 'box', host: '127.0.0.1', port: Number(process.env.BROWSERPAW_SSH_PORT), username: os.userInfo().username, auth: 'key', privateKey: fs.readFileSync(process.env.BROWSERPAW_SSH_KEY!, 'utf8') }] };
+  await ssh.globalActions!.test_host!.run({ name: 'box' }, { get config() { return config; }, setConfig: async (n: any) => { config = n; }, log } as any); // pins the host key
+  saved.savePlain('ssh', config);
+  where = { sshHost: 'box' };
+}
 const pluginConfig = {
-  hosts: [{ name: 'here', native: true, browserpawDir: process.env.BROWSERPAW_DIR || '~/dev/browserpaw', chromium, profilesDir: path.join(root, 'profiles'), env: '' }],
+  hosts: [{ name: 'here', ...where, browserpawDir: process.env.BROWSERPAW_DIR || '~/dev/browserpaw', chromium, profilesDir: path.join(root, 'profiles'), env: '' }],
   profiles: ['a', 'b'].map((name) => ({ name, host: 'here', headless: true, extraArgs: "--host-resolver-rules='MAP *.test 127.0.0.1'" })),
   startTimeoutSec: 45, callTimeoutMs: 60_000,
 };
@@ -60,9 +71,9 @@ try {
 
   inst = await bp.create({ instanceId: 'i', instanceName: 'bp', serverId: 's', config: { profiles: ['a', 'b'], allowTools: [], denyTools: [], idleDisconnectSec: 0 }, pluginConfig, global: () => ({ logRetentionDays: 30, connectionIdleSec: 600 }) as any, log, dep: depResolver(bp) } as any);
   inst.start();
-  const as = (principal: string) => async (tool: string, args: any = {}, profile = 'a') => {
+  const as = (principal: string) => async (tool: string, args: any = {}, profile = 'a', ask?: (spec: any) => Promise<string>) => {
     const t = inst.tools.find((x: any) => x.name === tool); assert.ok(t, `tool ${tool} is listed`);
-    const r = await t.handler({ profile, ...args }, { principal, sessionId: `${principal}-1`, signal: new AbortController().signal });
+    const r = await t.handler({ profile, ...args }, { principal, sessionId: `${principal}-1`, ask, signal: new AbortController().signal });
     return { error: !!r.isError, text: r.content.map((c: any) => c.text ?? `[${c.type}]`).join('\n') as string };
   };
   const alice = as('alice'), bob = as('bob');
@@ -113,12 +124,66 @@ try {
     const before = await action('profile_status', 'a');
     await action('stop_profile', 'a');
     await until(async () => !(await action('profile_status', 'a')).running, 'browser stopped');
-    await good(alice('chrome_navigate', { url: url('ok', '/again') }));
+    // Through a tunnel a dead bridge looks like a lost answer, so that call is reported instead of repeated.
+    const first = await alice('chrome_navigate', { url: url('ok', '/again') });
+    if (first.error) { assert.ok(process.env.BROWSERPAW_SSH_PORT, first.text); assert.match(first.text, /may or may not have run/); await good(alice('chrome_navigate', { url: url('ok', '/again') })); }
     assert.notEqual((await action('profile_status', 'a')).chromiumPid, before.chromiumPid);
     await alice('chrome_javascript', { tabId: await tabOf(alice, 'a', '/again'), code: `await fetch(${JSON.stringify(url('evil', '/restart'))}).catch(() => {}); return 1` });
   });
+  await step('a link that opens a new tab is attributed to the agent', async () => {
+    const tabId = await tabOf(alice, 'a', '/again');
+    const [, index] = /\[(\d+)\] link \"New tab/.exec(JSON.parse(await good(alice('chrome_read_dom', { tabId }))).treeString)!;
+    await good(alice('chrome_interact_index', { tabId, index: Number(index) }));
+    await until(async () => (await rows()).some((r) => r.url.endsWith('/child') && r.principal === 'alice'), 'child tab attributed');
+  });
+  await step('local files are refused, as an argument and from a script', async () => {
+    assert.ok((await alice('chrome_navigate', { url: 'file:///etc/passwd' })).error);
+    assert.ok((await alice('chrome_navigate', { url: 'view-source:file:///etc/passwd' })).error);
+    await alice('chrome_cdp_execute', { tabId: await tabOf(alice, 'a', '/again'), method: 'Runtime.evaluate', params: { expression: "window.open('file:///etc/passwd')" } });
+    await new Promise((r) => setTimeout(r, 700));
+    assert.doesNotMatch(await good(alice('get_windows_and_tabs')), /file:\/\//);
+  });
+  await step('every tool answers over MCP', async () => {
+    const p = 'b';
+    await good(bob('chrome_navigate', { url: url('ok', '/tools') }, p));
+    const tabId = await tabOf(bob, p, '/tools');
+    const tree = JSON.parse(await good(bob('chrome_read_dom', { tabId }, p))).treeString as string;
+    const at = (label: string) => Number(new RegExp(`\\[(\\d+)\\][^\\n]*"${label}`).exec(tree)?.[1]);
+    const cases: [string, any][] = [
+      ['chrome_history', { action: 'search', query: 'ok.test' }], ['chrome_bookmarks', { action: 'tree' }], ['chrome_downloads', { action: 'list' }],
+      ['chrome_page', { action: 'text_links', tabId }], ['chrome_tab_group_list', {}], ['chrome_inspect_media', { tabId, discover: true }], ['chrome_dismiss_overlay', { tabId }],
+      ['chrome_task', { action: 'list' }], ['chrome_skill', { action: 'list' }], ['chrome_screenshot', { tabId, fullPage: true }],
+      ['chrome_network_request', { url: url('ok', '/req'), tabId }], ['chrome_network_capture', { action: 'status' }], ['chrome_keyboard', { tabId, keys: 'Tab' }],
+      ['chrome_console', { tabId }], ['chrome_upload_file', { tabId, index: at('File'), base64Data: 'aGk=', fileName: 'a.txt' }],
+      ['chrome_fill_index', { tabId, index: at('Name'), value: 'Ada' }], ['chrome_get_dropdown_options', { tabId, index: at('Pick') }],
+      ['chrome_batch_actions', { tabId, actions: [{ type: 'click', index: at('Press me') }] }], ['chrome_get_markdown', { tabId }], ['chrome_smart_scroll', { tabId, direction: 'down' }],
+      ['chrome_grep', { tabId, query: 'Hello' }], ['chrome_cdp_execute', { tabId, method: 'Runtime.evaluate', params: { expression: '6*7' } }], ['chrome_doctor', {}],
+      ['chrome_switch_tab', { tabId }], ['chrome_tab_group_create', { tabIds: [tabId], title: 'live' }], ['chrome_tab_group_ungroup', { tabIds: [tabId] }], ['chrome_close_tabs', { tabIds: [tabId] }],
+    ];
+    const bad: string[] = [];
+    for (const [tool, args] of cases) { const r = await bob(tool, args, p); if (r.error) bad.push(`${tool}: ${r.text.slice(0, 300)}`); }
+    assert.deepEqual(bad, []);
+    // these need a dialog, a person or a group id, so only check that the bridge knows them
+    const covered = new Set([...cases.map(([t]) => t), 'chrome_navigate', 'chrome_read_dom', 'chrome_interact_index', 'chrome_javascript', 'chrome_handle_download', 'get_windows_and_tabs', 'profiles', 'policy']);
+    say('not called:', inst.tools.map((t: any) => t.name).filter((n: string) => !covered.has(n)).join(', '));
+  });
+  await step('ask by default: a person approves the URL, or it is refused', async () => {
+    await (policy.actions as any).set_policy.run({ policy: 'ask' });
+    const asked: any[] = [];
+    await good(alice('chrome_navigate', { url: url('ok', '/asked') }, 'a', async (spec) => { asked.push(spec.subject.url); return 'admin'; }));
+    assert.deepEqual(asked, [url('ok', '/asked')]);
+    assert.ok((await alice('chrome_navigate', { url: url('ok', '/refused') }, 'a', async () => { throw new Error('denied'); })).error);
+  });
+  await step('deny by default: only allowed sites load, pages and subresources', async () => {
+    await (policy.actions as any).set_policy.run({ policy: 'deny' });
+    await (policy.actions as any).rule.run({ action: 'allow', kind: 'domain', value: 'ok.test' });
+    await good(alice('chrome_navigate', { url: url('ok', '/allowed') }));
+    assert.ok((await alice('chrome_navigate', { url: url('other', '/arg') })).error);
+    await alice('chrome_javascript', { tabId: await tabOf(alice, 'a', '/allowed'), code: `await fetch(${JSON.stringify(url('other', '/sub'))}).catch(() => {}); return 1` });
+    await until(async () => (await rows()).some((r) => r.blocked === 'default: deny' && r.url.endsWith('/sub')), 'default deny logged');
+  });
   await step('the blocked site was never contacted', async () => {
-    assert.deepEqual(hits.filter((h) => /^(evil|late)\./.test(h)), []);
+    assert.deepEqual(hits.filter((h) => /^(evil|late|other)\./.test(h) || h.endsWith('/refused')), []);
     assert.ok(hits.includes('ok.test/again'));
   });
 } finally {

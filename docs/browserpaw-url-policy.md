@@ -208,11 +208,9 @@ State lives in `chrome.storage.session` (survives service-worker restarts, clear
 
 ## To verify in a real browser
 
-`test/browserpaw-live.ts` checks these against a real Chromium: iframe, image, fetch, websocket and scripted navigation blocked and attributed, `directUrl` downloads, a rule change on a running browser, and a browser restart. The rest is unit-tested with fakes only:
+`test/browserpaw-live.ts` checks these against a real Chromium: iframe, image, fetch, websocket and scripted navigation blocked and attributed, `directUrl` downloads, a rule change on a running browser, a browser restart, `target=_blank` attribution, `file:` refusal, and the ask and deny defaults. It can also run over ssh. The rest is unit-tested with fakes only:
 
 - Whether DNR applies to requests the extension makes itself (from the service worker).
-- `onCreatedNavigationTarget` inheritance for `target=_blank` and `window.open`.
-- The nav guard on `file:///` and `view-source:file:///`.
 - Restarting the browser with a stale rev: block-all isn't reinstalled (the stored policy is kept), and MControlProgram re-pushes on the first pull.
 
 ## Remaining caveats
