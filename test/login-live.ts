@@ -57,11 +57,20 @@ try {
   const ask = async (tool: string, args: any) => { let r: any; do { r = JSON.parse((await use(logins, tool, args)).text); } while (r.inProgress); return r; };
 
   const handedOff = async (credential: string) => {
+    const given = new Set<number>();
     for (const how of [/^logged in/, /^already logged in/]) {
       const r = await ask('login', { credential }); assert.equal(r.state, 'in', r.message); assert.match(r.message, how);
       assert.match((await use(agent, 'chrome_get_markdown')).text, /Welcome back, bob/, 'the agent\'s next call lands in the tab it was given');
-      const closed = await use(agent, 'chrome_close_tabs', { tabIds: [r.tab.tabId] }); assert.ok(!closed.error, closed.text);
+      given.add(r.tab.tabId);
     }
+    assert.equal(given.size, 1, 'the same tab both times'); const [tabId] = given;
+    const count = async () => JSON.parse((await use(agent, 'get_windows_and_tabs')).text).windows.flatMap((w: any) => w.tabs).length, open = await count();
+    await use(agent, 'chrome_navigate', { tabId, url: `${base}/reports?x=1` });
+    assert.equal((await ask('status', { credential, fresh: true })).state, 'in');
+    const at = JSON.parse((await use(agent, 'get_windows_and_tabs')).text).windows.flatMap((w: any) => w.tabs).find((t: any) => t.tabId === tabId).url; assert.equal(at, `${base}/reports?x=1`, 'back on the agent\'s page');
+    sessions.clear(); assert.equal((await ask('status', { credential, fresh: true })).state, 'out', 'the stale tab is reloaded');
+    assert.doesNotMatch((await use(agent, 'chrome_get_markdown', { tabId })).text, /Welcome back, bob/); assert.equal(await count(), open);
+    const closed = await use(agent, 'chrome_close_tabs', { tabIds: [tabId] }); assert.ok(!closed.error, closed.text);
   };
   await step('the AI service answers', () => on(login, 'test_ai', {}));
   await use(agent, 'chrome_navigate', { url: `${base}/login`, newTab: true });

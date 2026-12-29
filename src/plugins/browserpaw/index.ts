@@ -298,8 +298,8 @@ async function openProfile(ssh: SshApi, g: GlobalCfg, name: string, log: Log) {
 export interface BrowserSession {
   /** Call any BrowserPaw tool (also those hidden from agents). The URL policy's block rules apply; an `ask` counts as approved, so only pass URLs an admin has chosen. */
   call(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
-  /** Open an admin-chosen URL in a new tab that belongs to this agent: its later calls go there. Returns the tab id. */
-  openFor(agent: { principal?: string; sessionId?: string }, url: string): Promise<number>;
+  /** Open an admin-chosen URL in a tab that belongs to this agent, a new one unless given: its later calls go there. Returns the tab id. */
+  openFor(agent: { principal?: string; sessionId?: string }, url: string, tabId?: number): Promise<number>;
   /** Make the browser send `value` as the Authorization header to these hosts until it closes; null stops that. */
   authHeader(hosts: string[], https: boolean, value: string | null): Promise<void>;
   /** Change what refused agents are told. */
@@ -337,8 +337,8 @@ const api: BrowserpawApi = {
       };
       return {
         call: (tool, args, signal) => callAs(who, tool, args, signal),
-        async openFor(agent, url) {
-          const r = await callAs({ ...who, principal: agent.principal, sessionId: agent.sessionId } as typeof who, 'chrome_navigate', { url, newTab: true, background: true });
+        async openFor(agent, url, tab) {
+          const r = await callAs({ ...who, principal: agent.principal, sessionId: agent.sessionId } as typeof who, 'chrome_navigate', { url, ...(tab === undefined ? { newTab: true } : { tabId: tab }), background: true });
           const body = r.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
           let tabId: unknown; try { tabId = JSON.parse(body).tabId; } catch { /* not JSON: an error */ }
           if (r.isError || !Number.isInteger(tabId)) throw new Error(body.slice(0, 300) || 'the browser did not open the tab');
@@ -429,7 +429,7 @@ function lookup(g: GlobalCfg, profile: string) {
 const plugin: MControlProgramPlugin = {
   id: 'browserpaw',
   name: 'BrowserPaw',
-  version: '0.6.0',
+  version: '0.7.0',
   navOrder: 40,
   description: 'Run isolated Chromium profiles with the BrowserPaw extension on SSH hosts and give agents their browser tools. MControlProgram sets up the profiles, launches Chromium and tunnels to the bridge; agents never get SSH access or the bridge token. Hosts without ssh can be "manual": the admin runs the shown setup script and MControlProgram reaches the bridge over http.',
   dependencies: { ssh: '^0.2.0', web: '^0.2.0' },

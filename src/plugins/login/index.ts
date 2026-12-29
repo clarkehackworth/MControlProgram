@@ -78,19 +78,28 @@ const jobs = new Map<string, Job>();
 const failures = new Map<string, number[]>();
 const DOING: Record<Kind, string> = { check: 'checking the login of', login: 'logging in as', logout: 'logging out' };
 
+/** The tab each agent was last given for a login. Lost on a restart; then it just gets a new one. */
+const handed = new Map<string, { tabId: number; sessionId?: string }>();
 type Agent = Pick<ToolCallContext, 'principal' | 'sessionId'>;
 async function perform(kind: Kind, c: Credential, signs: Signs, profile: string, log: Log, agent: Agent): Promise<Outcome> {
   const signal = AbortSignal.timeout(RUN_MS);
   const session = await bp().acquire(profile, `${DOING[kind]} ${c.name}`, log);
   const engine = new Engine(c, session, makeAi(), (s) => log.info(`login ${c.name} on ${profile}: ${s}`), signal, tuning.settleMs);
   const report = (ok: boolean, r: CheckResult, message: string): Outcome => { saveState(c, profile, r); return { ok, state: r.state, message, checkedAt: new Date(r.at).toISOString() }; };
-  /** The tab the password was typed in is closed; the agent gets a fresh one of its own. */
+  const mineKey = `${c.name}\0${profile}\0${agent.principal ?? ''}`, mine = handed.get(mineKey);
+  /** The tab the password was typed in is closed; the agent goes on in the tab it was given before, or gets a fresh one. */
   const handOff = async (o: Outcome): Promise<Outcome> => {
-    try { return { ...o, tab: { tabId: await session.openFor(agent, signs.checkUrl), url: plainUrl(signs.checkUrl) }, note: 'This tab is yours: your browser tools use it from now on.' }; }
+    try {
+      const old = await engine.siteTab(mine?.tabId);
+      if (old && mine!.sessionId === agent.sessionId && /^already/.test(o.message)) return { ...o, tab: { tabId: old.tabId, url: plainUrl(old.url) }, note: 'This is the tab you already had for this login. Pass its tabId if you have moved on to another.' };
+      const tabId = await session.openFor(agent, signs.checkUrl, old?.tabId);
+      handed.set(mineKey, { tabId, sessionId: agent.sessionId });
+      return { ...o, tab: { tabId, url: plainUrl(signs.checkUrl) }, note: 'This tab is yours: your browser tools use it from now on.' };
+    }
     catch (e) { return { ...o, note: `The login is fine, but no tab could be opened for you (${engine.redact((e as Error).message)}). Open the site yourself.` }; }
   };
   try {
-    const before = await engine.check(signs);
+    const before = await engine.check(signs, mine?.tabId);
     if (kind === 'check') return report(true, before, before.reason);
     if (kind === 'login') {
       if (before.state === 'in') return await handOff(report(true, before, `already logged in: ${before.reason}`));
@@ -101,7 +110,7 @@ async function perform(kind: Kind, c: Credential, signs: Signs, profile: string,
       if (before.state === 'other') return report(false, before, `a different user is logged in; left as is. ${before.reason}`);
       await engine.logout(signs.checkUrl);
     }
-    const after = await engine.check(signs);
+    const after = await engine.check(signs, kind === 'logout' ? mine?.tabId : undefined);
     const ok = after.state === (kind === 'login' ? 'in' : 'out');
     const done = report(ok, after, `${ok ? (kind === 'login' ? 'logged in' : 'logged out') : `the ${kind} ran, but the check afterwards says otherwise`}: ${after.reason}`);
     return ok && kind === 'login' ? await handOff(done) : done;
@@ -312,10 +321,10 @@ const credentialSchema = {
 const plugin: MControlProgramPlugin = {
   id: 'login',
   name: 'BrowserPaw Login',
-  version: '0.3.0',
+  version: '0.4.0',
   navOrder: 41,
   description: 'Website logins for BrowserPaw profiles. An AI service logs the browser in and out and tells whether a user is logged in; agents can ask for that but never see the credentials, and can\'t touch the browser meanwhile.',
-  dependencies: { browserpaw: '^0.6.0' },
+  dependencies: { browserpaw: '^0.7.0' },
   init(h) { host = h; },
   globalConfigSchema: { type: 'object', properties: {
     credentials: { type: 'array', title: 'Credentials', items: credentialSchema, default: [] },
@@ -370,9 +379,9 @@ const plugin: MControlProgramPlugin = {
       tools: [
         { name: 'list', description: 'List the website logins you can use: username, account type, description, site (FQDN), whether it has MFA, the browser profiles it works in and the last known state there. No passwords or tokens.', annotations: { readOnlyHint: true },
           handler: () => text(JSON.stringify(mine().map((c) => ({ ...metadata(c), ready: !!signsOf(c), profiles: profilesFor(c).map((p) => { const st = lastState(c, p); return { profile: p, lastState: st?.state ?? 'unknown', ...(st ? { lastCheckedAt: new Date(st.at).toISOString() } : {}) }; }) })), null, 2)) },
-        { name: 'status', description: 'Is this user logged in to the site, in this browser? Loads the site and looks. state: in, out, other (a different user) or unknown. A result under a minute old is reused unless fresh is true.', annotations: { readOnlyHint: true },
+        { name: 'status', description: 'Is this user logged in to the site, in this browser? Loads the site and looks. If the tab login gave you is still on the site, that tab is used and then returned to the page it was on, unless the user is logged out; what you typed there but did not save is lost. state: in, out, other (a different user) or unknown. A result under a minute old is reused unless fresh is true.', annotations: { readOnlyHint: true },
           inputSchema: { ...target, fresh: z.boolean().optional().describe('Check again even if the last check is recent') }, handler: doing('check') },
-        { name: 'login', description: 'Log this user in to the site in a browser profile, including MFA. Does nothing if already logged in. Leaves the site open in a new tab for you and returns its tabId. Can take a few minutes: if it answers inProgress, call it again with the same arguments for the result. Your browser tools for the profile are refused until it is done.', annotations: { destructiveHint: false, idempotentHint: true },
+        { name: 'login', description: 'Log this user in to the site in a browser profile, including MFA. Does nothing if already logged in. Leaves the site open in a tab for you (the one you already had for it, if still open) and returns its tabId. Can take a few minutes: if it answers inProgress, call it again with the same arguments for the result. Your browser tools for the profile are refused until it is done.', annotations: { destructiveHint: false, idempotentHint: true },
           inputSchema: target, handler: doing('login') },
         { name: 'logout', description: 'Log this user out of the site in a browser profile. Does nothing if already logged out. If it answers inProgress, call it again for the result.', annotations: { idempotentHint: true },
           inputSchema: target, handler: doing('logout') },
