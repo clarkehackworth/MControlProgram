@@ -66,7 +66,7 @@ test('AI client: sends the key, retries a bad answer once told why, gives up wit
 
 const PASSWORD = 'pa$$-w0rd&x', SEED = 'JBSWY3DPEHPK3PXP';
 function fakeSite(opts: { host?: string; frameHost?: string } = {}) {
-  const s = { page: 'login' as 'login' | 'code' | 'home', loggedIn: false, typed: {} as Record<string, string>, tabs: new Map<number, string>([[1, 'https://agent.example/']]), next: 10, calls: [] as string[], tries: 0, seed: SEED };
+  const s = { page: 'login' as 'login' | 'code' | 'home', loggedIn: false, typed: {} as Record<string, string>, tabs: new Map<number, string>([[1, 'https://agent.example/']]), next: 10, calls: [] as string[], tries: 0, seed: SEED, reloaded: [] as number[], visits: [] as string[], noWindow: false };
   const origin = `https://${opts.host ?? 'site.test'}`;
   const pages: Record<string, [string, string, string?][]> = {
     login: [['textbox "User"', 'text'], ['textbox "Pass"', 'password'], ['textbox placeholder="type="password""', 'text'], ['button "Sign in"', 'button']],
@@ -79,7 +79,8 @@ function fakeSite(opts: { host?: string; frameHost?: string } = {}) {
     s.calls.push(tool);
     switch (tool) {
       case 'get_windows_and_tabs': return ok({ windows: [{ tabs: [...s.tabs].map(([tabId, url]) => ({ tabId, url })) }] });
-      case 'chrome_navigate': { const id = a.tabId ?? s.next++; s.page = s.loggedIn ? 'home' : 'login'; s.tabs.set(id, `${origin}/${s.page}?session=zzz`); return ok({ tabId: id }); }
+      case 'chrome_navigate': { const id = a.tabId ?? s.next++; if (a.tabId) s.visits.push(a.url); s.page = s.loggedIn ? 'home' : 'login'; s.tabs.set(id, `${origin}/${s.page}?session=zzz`); return ok({ tabId: id }); }
+      case 'chrome_cdp_execute': assert.deepEqual([a.method, a.params], ['Page.reload', { ignoreCache: true }]); s.reloaded.push(a.tabId); s.page = s.loggedIn ? 'home' : 'login'; return ok({});
       case 'chrome_close_tabs': for (const t of a.tabIds) s.tabs.delete(t); return ok({});
       case 'chrome_cookies': if (a.action === 'list') return { content: [], structuredContent: { items: [{ name: 'sid', domain: '.site.test', path: '/', secure: true }] } }; if (a.action === 'rm') s.loggedIn = false; if (a.action === 'set') s.loggedIn = a.value === 'good-session'; return { content: [], structuredContent: {} };
       case 'chrome_storage': return { content: [], structuredContent: {} };
@@ -98,7 +99,7 @@ function fakeSite(opts: { host?: string; frameHost?: string } = {}) {
     }
   };
   const handed: any[] = [];
-  return { s, call, authHeader: async () => {}, handed, openFor: async (agent: any, url: string) => { if (handed.length === 2) throw new Error('no window'); handed.push([agent.principal, agent.sessionId, url]); return 70 + handed.length; } };
+  return { s, call, authHeader: async () => {}, handed, openFor: async (agent: any, url: string, tab?: number) => { if (s.noWindow) throw new Error('no window'); handed.push([agent.principal, agent.sessionId, url, tab]); const id = tab ?? 70 + handed.length; s.tabs.set(id, url); return id; } };
 }
 const cred = (over = {}) => ({ name: 'bob', kind: 'password' as const, loginUrl: 'https://site.test/login', profiles: ['p'], username: 'bob', password: PASSWORD, mfa: 'totp' as const, totpSecret: SEED, ...over });
 /** Answers from a script, or as a sensible model would; records all it was shown. */
@@ -168,6 +169,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   login.setAi(() => ai.ask); login.tuning.settleMs = 1;
   const act = async (k: string) => { await (plugin.globalActions as any)[k].run({ name: 'bob', profile: 'p' }, { log: quiet }); for (;;) { const v: any = await (plugin.globalActions as any).setup_state.run({ name: 'bob' }); if (!v.busy) return v; await sleep(5); } };
   // a fresh seed per login, or each would wait for the next 30 s code
+  const signsUrl = () => site.handed[0][2] as string;
   const reseed = (n: number) => { c.totpSecret = site.s.seed = 'ABCDEFGH'[n]!.repeat(16); };
   const make = (serverId = 's') => plugin.create({ instanceId: 'i', serverId, config: { credentials: ['bob'] }, log: quiet, dep: () => bp } as any) as any;
   const inst = make();
@@ -193,7 +195,15 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   assert.equal((await use('status')).cached, true);
   assert.deepEqual([(await use('status', { fresh: true })).state, held], ['in', undefined]);
   const already = await use('login'); assert.match(already.message, /already logged in/);
-  assert.equal(already.tab.tabId, 71); assert.deepEqual(site.handed[0].slice(0, 2), ['a', 'a-1'], 'the tab is opened as the agent'); assert.equal(site.s.tabs.size, 1, 'the plugin\'s own tabs are closed');
+  assert.equal(already.tab.tabId, 71); assert.deepEqual(site.handed[0].slice(0, 2), ['a', 'a-1'], 'the tab is opened as the agent'); assert.deepEqual([...site.s.tabs.keys()], [1, 71], 'the plugin\'s own tabs are closed');
+  site.s.reloaded = []; const again = await use('login'); assert.equal(again.tab.tabId, 71); assert.equal(site.handed.length, 1, 'no second tab');
+  assert.equal((await use('status', { fresh: true })).state, 'in'); assert.deepEqual(site.s.reloaded, [71, 71], 'checks run in the agent\'s tab');
+  const deep = 'https://site.test/stacks/7?tab=logs#end'; site.s.tabs.set(71, deep); site.s.visits = [];
+  assert.equal((await use('status', { fresh: true })).state, 'in'); assert.deepEqual(site.s.visits, [signsUrl(), deep], 'checks the recorded page, then goes back');
+  site.s.tabs.set(71, deep); site.s.visits = []; site.s.loggedIn = false;
+  assert.equal((await use('status', { fresh: true })).state, 'out', 'a session that ended is noticed'); assert.deepEqual(site.s.visits, [signsUrl()], 'logged out: stays there'); site.s.loggedIn = true;
+  site.s.tabs.set(71, 'https://elsewhere.test/'); site.s.reloaded = []; assert.equal((await use('status', { fresh: true })).state, 'in'); assert.ok(!site.s.reloaded.includes(71), 'a tab the agent took elsewhere is left alone');
+  site.s.tabs.set(71, signsUrl());
   const out = await use('logout'); assert.equal(out.state, 'out'); assert.equal(out.tab, undefined);
   assert.match((await use('status', { profile: 'q' })).text, /can't be used in profile/);
   assert.match((await use('login', {}, make('other-server'))).text, /not paired with any browser profile available here/);
@@ -203,9 +213,9 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const first = await use('login'); assert.equal(first.inProgress, true); assert.ok(!first.isError);
   assert.match((await use('logout')).message, /busy logging in as bob/);
   let r: any; for (let i = 0; i < 4000 && !(r = await use('login')).state; i++) await sleep(5);
-  assert.equal(r.state, 'in'); assert.equal(labels.length - before, 1, 'logged in once'); assert.equal(r.tab.tabId, 72);
+  assert.equal(r.state, 'in'); assert.equal(labels.length - before, 1, 'logged in once'); assert.equal(r.tab.tabId, 71); assert.equal(site.handed.at(-1)[3], 71, 'a real login goes on in the same tab');
   delay = 0; login.tuning.toolWaitMs = 45_000;
-  const noTab = await use('login'); assert.ok(noTab.ok && !noTab.isError && /no tab could be opened/.test(noTab.note), 'a failed hand-off does not fail the login');
+  site.s.tabs.delete(71); site.s.noWindow = true; const noTab = await use('login'); assert.ok(noTab.ok && !noTab.isError && /no tab could be opened/.test(noTab.note), 'a failed hand-off does not fail the login');
 
   // failures: three in a row, then refused without touching the site
   await use('logout'); c.password = 'changed-meanwhile';
