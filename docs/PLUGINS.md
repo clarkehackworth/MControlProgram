@@ -232,7 +232,7 @@ Rules live in their own tables (`ssh_rules`, `ssh_policy`), apply live to every 
 
 ## Built-in: login (BrowserPaw Login)
 
-Stores website logins and uses an AI service to log BrowserPaw profiles in and out. Set the service on Plugins → BrowserPaw → **Configure**: URL of an OpenAI-style API (`…/v1`), key and model.
+Stores website logins and uses an AI service to log BrowserPaw profiles in and out. Set the service with **Set up** on the BrowserPaw Login page (or Plugins → BrowserPaw Login → **Configure**): URL of an OpenAI-style API (`…/v1`), key and model.
 
 **Setup** (BrowserPaw Login → **Set up login…**): enter the details and pick a browser, then *test login* (always from the beginning: it first signs that browser out of the allowed hosts) → *login was successful* → log out → *the user is logged out* → *final check*. The AI writes down the signs of both states, and the final check must tell them apart before the credential is `ready`. Changing the login URL, allowed hosts, type or username means doing the setup again. Then add the credential to a server with **Pair server**; that server must expose the browser profile too.
 

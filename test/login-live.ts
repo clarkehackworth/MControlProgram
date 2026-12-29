@@ -31,10 +31,10 @@ const logged: string[] = [];
 const rec = (...a: any[]) => { const s = a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' '); logged.push(s); if (env.SHOW) console.error('   ', s); };
 const log = { debug: rec, info: rec, warn: rec, error: rec, connection: rec } as any;
 const bpConfig = { ...bp.defaultGlobalConfig, hosts: [{ name: 'here', native: true, browserpawDir: env.BROWSERPAW_DIR || '~/dev/browserpaw', chromium: env.BROWSERPAW_CHROMIUM, profilesDir: path.join(root, 'profiles'), env: '' }],
-  profiles: [{ name: 'a', host: 'here', headless: true, extraArgs: "--host-resolver-rules='MAP *.test 127.0.0.1'" }], aiUrl: env.LOGIN_AI_URL, aiKey: env.LOGIN_AI_KEY, aiModel: env.LOGIN_AI_MODEL };
+  profiles: [{ name: 'a', host: 'here', headless: true, extraArgs: "--host-resolver-rules='MAP *.test 127.0.0.1'" }] };
 pluginConfig.savePlain('browserpaw', bpConfig);
 const common = { profiles: ['a'], username: 'bob' };
-const save = (hints = '') => pluginConfig.savePlain('login', { credentials: [
+const save = (hints = '') => pluginConfig.savePlain('login', { aiUrl: env.LOGIN_AI_URL, aiKey: env.LOGIN_AI_KEY, aiModel: env.LOGIN_AI_MODEL, credentials: [
   { ...common, name: 'bob', kind: 'password', loginUrl: `${base}/login`, password: PASSWORD, mfa: 'totp', totpSecret: SEED, loginHints: hints },
   { ...common, name: 'cookie', kind: 'cookie', loginUrl: `${base}/login`, cookies: 'sid=cookiesession1' },
   { ...common, name: 'token', kind: 'bearer', loginUrl: `${base}/token`, token: 'tok-12345678', tokenIn: 'localStorage', tokenKey: 'jwt' },

@@ -30,7 +30,7 @@ import { sp } from './platform.js';
 
 interface HostCfg { name: string; sshHost: string; os?: Os | 'auto'; browser?: Browser; description?: string; browserpawDir?: string; native?: boolean; manual?: boolean; homeDir?: string; bridgeHost?: string; bridgeToken?: string; repoUrl?: string; extensionDir?: string; chromium?: string; profilesDir?: string; env?: string }
 interface ProfileCfg { name: string; host: string; description?: string; bridgePort?: number; headless?: boolean; autoStart?: boolean; proxy?: string; proxyBypass?: string; pwnfoxColor?: PwnfoxColor; extraArgs?: string }
-interface GlobalCfg { hosts: HostCfg[]; profiles: ProfileCfg[]; startTimeoutSec: number; callTimeoutMs: number; aiUrl?: string; aiKey?: string; aiModel?: string }
+interface GlobalCfg { hosts: HostCfg[]; profiles: ProfileCfg[]; startTimeoutSec: number; callTimeoutMs: number }
 interface Cfg { profiles: string[]; profilesDisabled?: string[]; allowTools: string[]; denyTools: string[]; idleDisconnectSec: number }
 type Log = PluginContext['log'];
 interface CachedTool { name: string; title?: string; description?: string; inputSchema?: Record<string, any>; annotations?: ToolDefinition['annotations'] }
@@ -311,8 +311,6 @@ export interface BrowserpawApi {
   exposedOn(serverId: string): string[];
   /** Keep agents out of the profile and get the only handle that can drive it. Always release it. */
   acquire(profile: string, label: string, log: Log): Promise<BrowserSession>;
-  /** The AI service from the plugin's settings (OpenAI-style API); undefined until it is set up. */
-  ai(): { url: string; key: string; model: string } | undefined;
 }
 /** Running instances → what they expose. */
 const exposed = new Map<string, { serverId: string; names: string[] }>();
@@ -349,10 +347,6 @@ const api: BrowserpawApi = {
         },
       };
     } catch (e) { held.release(); throw e; }
-  },
-  ai() {
-    const { aiUrl, aiKey, aiModel } = currentConfig();
-    return aiUrl && aiModel ? { url: aiUrl.replace(/\/+$/, ''), key: aiKey ?? '', model: aiModel } : undefined;
   },
 };
 
@@ -425,7 +419,7 @@ function lookup(g: GlobalCfg, profile: string) {
 const plugin: MControlProgramPlugin = {
   id: 'browserpaw',
   name: 'BrowserPaw',
-  version: '0.4.0',
+  version: '0.5.0',
   navOrder: 40,
   description: 'Run isolated Chromium profiles with the BrowserPaw extension on SSH hosts and give agents their browser tools. MControlProgram sets up the profiles, launches Chromium and tunnels to the bridge; agents never get SSH access or the bridge token. Hosts without ssh can be "manual": the admin runs the shown setup script and MControlProgram reaches the bridge over http.',
   dependencies: { ssh: '^0.2.0', web: '^0.2.0' },
@@ -438,9 +432,6 @@ const plugin: MControlProgramPlugin = {
       profiles: { type: 'array', title: 'Profiles', description: 'Each profile is its own Chromium user-data-dir (cookies, logins) with its own BrowserPaw bridge.', items: profileSchema, default: [] },
       startTimeoutSec: { type: 'integer', title: 'Start timeout (seconds)', default: 45 },
       callTimeoutMs: { type: 'integer', title: 'Tool call timeout (ms)', default: 120000 },
-      aiUrl: { type: 'string', title: 'AI service URL', description: 'OpenAI-style API base, e.g. https://api.openai.com/v1 or http://litellm.lan:4000/v1. Used by BrowserPaw Login to log in and to tell whether a user is logged in. It is sent the text and addresses of the pages involved, never passwords, codes, tokens or cookies.', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
-      aiKey: { type: 'string', title: 'AI service API key', format: 'password', 'x-secret': true },
-      aiModel: { type: 'string', title: 'AI model', description: 'Model name as the service knows it' },
     },
   },
   defaultGlobalConfig: { hosts: [], profiles: [], startTimeoutSec: 45, callTimeoutMs: 120000 },
