@@ -33,7 +33,7 @@ export default function PluginPage() {
       <p className="muted" style={{ marginTop: 0 }}>{p.description}</p>
       {inventoryKeys(p).map((k) => <Inventory key={k} p={p} k={k} servers={servers ?? []} reload={reload} options={optionSources(p, plugins)} ui={ui.inventory?.[k] ?? {}}
         selected={selected[k]} onSelect={k in selected ? (name) => setPicked({ ...picked, [k]: name }) : undefined} />)}
-      {ui.Page && <ui.Page plugin={p} selected={selected} />}
+      {ui.Page && <ui.Page plugin={p} selected={selected} reload={reload} />}
     </>
   )
 }

@@ -10,7 +10,7 @@ import type { Approval, PluginMeta } from './api'
  */
 export interface PluginUi {
   /** Rendered on the plugin's page under its inventories (logs, rules, …). */
-  Page?: ComponentType<{ plugin: PluginMeta; selected: Record<string, string | undefined> }>
+  Page?: ComponentType<{ plugin: PluginMeta; selected: Record<string, string | undefined>; /** refetch `plugin` after saving its config */ reload: () => Promise<void> }>
   /** Per inventory (array key in the plugin's global config). */
   inventory?: Record<string, InventoryUi>
   /** Asks raised by this plugin (approval queue). */

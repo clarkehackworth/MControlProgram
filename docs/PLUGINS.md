@@ -205,7 +205,7 @@ Its default export is a `PluginUi` (`web/src/plugin-ui.ts`); every slot is optio
 
 | Slot | Where it shows |
 |---|---|
-| `Page` | The plugin's page, under its inventories (logs, rules…). Props: `plugin`, `selected` |
+| `Page` | The plugin's page, under its inventories (logs, rules…). Props: `plugin`, `selected`, `reload` |
 | `inventory[key].AddButton` / `EditExtra` / `Delete` | A guided add flow, extras in the edit dialog, a custom delete flow |
 | `inventory[key].selectable` | Rows are clickable; the chosen one is highlighted and passed to `Page` as `selected[key]` (first item by default) |
 | `asks.RuleDialog`, `asks.direct` + `asks.setRule` | "Add allow/block rule…" for this plugin's asks; or a one-switch rule with no dialog |
@@ -229,6 +229,32 @@ Rules live in their own tables (`ssh_rules`, `ssh_policy`), apply live to every 
 `search` is listed when an instance enables a **Search provider** (Brave, Tavily, Exa, Serper or a SearXNG server) from the plugin's inventory. Providers are tried in order until one answers. Keys stay on the server. The provider itself is the admin's choice, so access rules and the private-network check don't apply to it, but results the rules block are left out, and every search is in the request log.
 
 `fetch_page` returns a page's main content (`full: true` for all of it) and says when the page needs a real browser: a bot check, or content built by JavaScript.
+
+## Built-in: login (BrowserPaw Login)
+
+Stores website logins and uses an AI service to log BrowserPaw profiles in and out. Set the service on Plugins → BrowserPaw → **Configure**: URL of an OpenAI-style API (`…/v1`), key and model.
+
+**Setup** (BrowserPaw Login → **Set up login…**): enter the details and pick a browser, then *test login* (always from the beginning: it first signs that browser out of the allowed hosts) → *login was successful* → log out → *the user is logged out* → *final check*. The AI writes down the signs of both states, and the final check must tell them apart before the credential is `ready`. Changing the login URL, allowed hosts, type or username means doing the setup again. Then add the credential to a server with **Pair server**; that server must expose the browser profile too.
+
+| Credential type | Log in | Log out |
+|---|---|---|
+| `password` | The AI fills in the login form; TOTP codes are entered automatically | The AI clicks the site's log-out |
+| `cookie` | The stored cookies are set | Cookies and page storage are cleared |
+| `bearer` | `Authorization: Bearer …` on every request to the allowed hosts until the browser closes (needs a BrowserPaw build with `/url-policy/auth-header`), or a localStorage entry | The header, cookies and page storage are cleared |
+
+Agent tools: `list` (username, account type, description, FQDN, MFA, profiles, last known state), `status` (loads the site and looks; reused for a minute unless `fresh`), `login` and `logout`. A call that takes longer than 45 s answers `inProgress`; calling again joins the same run. After three failed logins in a row, more are refused for 15 minutes so the account is not locked.
+
+**What protects the secrets**
+
+- The AI never gets them. It writes `{{username}}`, `{{password}}` or `{{totp}}` and the plugin types the value: only on the login URL's host and the *other allowed hosts* (also checked for frames), never on http for an https login, and passwords only into password fields. Page text can't change that.
+- Page text and addresses (without query strings) do go to the AI service, and so does the username. Known secrets are removed first, also from errors and logs.
+- The profile is locked for the whole run (browserpaw's `acquire`): agents' browser calls are refused, running ones are waited for, and the login uses its own tab. The lock covers calls through MControlProgram, not a person at the browser or someone running BrowserPaw's CLI on that host.
+- Once logged in, agents that may run `chrome_javascript`, network capture or the cookie and storage tools can read what the site keeps in the page, including a bearer token. Hide those tools if that matters.
+- The URL policy's block rules apply. An *ask* counts as approved for the addresses the admin configured here.
+
+SMS and e-mail codes are not supported yet (see `docs/DEVLOG.md`); such a login, like a captcha, ends with `needsHuman`.
+
+`test/login-live.ts` runs all of it against a real browser and AI service.
 
 ## Built-in: browserpaw
 
