@@ -206,7 +206,7 @@ Its default export is a `PluginUi` (`web/src/plugin-ui.ts`); every slot is optio
 | Slot | Where it shows |
 |---|---|
 | `Page` | The plugin's page, under its inventories (logs, rules…). Props: `plugin`, `selected`, `reload` |
-| `inventory[key].AddButton` / `EditExtra` / `Delete` | A guided add flow, extras in the edit dialog, a custom delete flow |
+| `inventory[key].AddButton` / `clone` / `EditExtra` / `Delete` | A guided add flow, a Clone button on every row, extras in the edit dialog, a custom delete flow |
 | `inventory[key].selectable` | Rows are clickable; the chosen one is highlighted and passed to `Page` as `selected[key]` (first item by default) |
 | `asks.RuleDialog`, `asks.direct` + `asks.setRule` | "Add allow/block rule…" for this plugin's asks; or a one-switch rule with no dialog |
 

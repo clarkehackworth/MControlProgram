@@ -22,6 +22,8 @@ export interface InventoryUi {
   selectable?: boolean
   /** Extra button(s) next to "+ Add", e.g. a guided wizard. Makes "+ Add" a secondary button. */
   AddButton?: ComponentType<{ reload: () => Promise<void> }>
+  /** Rows get a "Clone" button: the add dialog, filled in with a copy of the item (stored secrets included). */
+  clone?: boolean
   /** Shown in the edit dialog under the form, for an existing item. */
   EditExtra?: ComponentType<{ item: any }>
   /** Replaces the delete confirmation for items where `when(item)` holds. `remove()` deletes the item from the config. */

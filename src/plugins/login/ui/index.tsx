@@ -205,5 +205,5 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
   </>
 }
 
-const ui: PluginUi = { inventory: { credentials: { AddButton: SetupButton } }, Page }
+const ui: PluginUi = { inventory: { credentials: { AddButton: SetupButton, clone: true } }, Page }
 export default ui
