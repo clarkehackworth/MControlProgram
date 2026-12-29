@@ -298,6 +298,8 @@ async function openProfile(ssh: SshApi, g: GlobalCfg, name: string, log: Log) {
 export interface BrowserSession {
   /** Call any BrowserPaw tool (also those hidden from agents). The URL policy's block rules apply; an `ask` counts as approved, so only pass URLs an admin has chosen. */
   call(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
+  /** Open an admin-chosen URL in a new tab that belongs to this agent: its later calls go there. Returns the tab id. */
+  openFor(agent: { principal?: string; sessionId?: string }, url: string): Promise<number>;
   /** Make the browser send `value` as the Authorization header to these hosts until it closes; null stops that. */
   authHeader(hosts: string[], https: boolean, value: string | null): Promise<void>;
   /** Change what refused agents are told. */
@@ -327,12 +329,20 @@ const api: BrowserpawApi = {
       // its own tab affinity, never an agent's; an admin configured the URLs, which answers any `ask`
       const who = { principal: 'mcontrolprogram', sessionId: randomUUID(), ask: async () => 'admin configuration' };
       let released = false;
+      const callAs = async (as: typeof who, tool: string, args: Record<string, unknown>, signal?: AbortSignal) => {
+        if (released) throw new Error('this browser session has ended');
+        const prepared = await policy.prepareCall(profile, tool, args, as);
+        await policy.ensureSynced(profile, call);
+        return await client.callTool({ name: tool, arguments: prepared }, undefined, { signal, timeout: g.callTimeoutMs }) as unknown as ToolResult;
+      };
       return {
-        async call(tool, args, signal) {
-          if (released) throw new Error('this browser session has ended');
-          const prepared = await policy.prepareCall(profile, tool, args, who);
-          await policy.ensureSynced(profile, call);
-          return await client.callTool({ name: tool, arguments: prepared }, undefined, { signal, timeout: g.callTimeoutMs }) as unknown as ToolResult;
+        call: (tool, args, signal) => callAs(who, tool, args, signal),
+        async openFor(agent, url) {
+          const r = await callAs({ ...who, principal: agent.principal, sessionId: agent.sessionId } as typeof who, 'chrome_navigate', { url, newTab: true, background: true });
+          const body = r.content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+          let tabId: unknown; try { tabId = JSON.parse(body).tabId; } catch { /* not JSON: an error */ }
+          if (r.isError || !Number.isInteger(tabId)) throw new Error(body.slice(0, 300) || 'the browser did not open the tab');
+          return tabId as number;
         },
         async authHeader(hosts, https, value) {
           if (released) throw new Error('this browser session has ended');
@@ -419,7 +429,7 @@ function lookup(g: GlobalCfg, profile: string) {
 const plugin: MControlProgramPlugin = {
   id: 'browserpaw',
   name: 'BrowserPaw',
-  version: '0.5.0',
+  version: '0.6.0',
   navOrder: 40,
   description: 'Run isolated Chromium profiles with the BrowserPaw extension on SSH hosts and give agents their browser tools. MControlProgram sets up the profiles, launches Chromium and tunnels to the bridge; agents never get SSH access or the bridge token. Hosts without ssh can be "manual": the admin runs the shown setup script and MControlProgram reaches the bridge over http.',
   dependencies: { ssh: '^0.2.0', web: '^0.2.0' },

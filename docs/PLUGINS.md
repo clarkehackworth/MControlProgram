@@ -242,7 +242,7 @@ Stores website logins and uses an AI service to log BrowserPaw profiles in and o
 | `cookie` | The stored cookies are set | Cookies and page storage are cleared |
 | `bearer` | `Authorization: Bearer …` on every request to the allowed hosts until the browser closes (needs a BrowserPaw build with `/url-policy/auth-header`), or a localStorage entry | The header, cookies and page storage are cleared |
 
-Agent tools: `list` (username, account type, description, FQDN, MFA, profiles, last known state), `status` (loads the site and looks; reused for a minute unless `fresh`), `login` and `logout`. A call that takes longer than 45 s answers `inProgress`; calling again joins the same run. After three failed logins in a row, more are refused for 15 minutes so the account is not locked.
+Agent tools: `list` (username, account type, description, FQDN, MFA, profiles, last known state), `status` (loads the site and looks; reused for a minute unless `fresh`), `login` and `logout`. A successful `login` closes the tab it worked in and leaves the site open in a fresh tab that belongs to the calling agent (`tab.tabId`); its next browser calls go there. A call that takes longer than 45 s answers `inProgress`; calling again joins the same run. After three failed logins in a row, more are refused for 15 minutes so the account is not locked.
 
 **What protects the secrets**
 

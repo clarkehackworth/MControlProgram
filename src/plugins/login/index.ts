@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { text, errorResult, type MControlProgramPlugin, type PluginContext, type PluginHost, type PluginInstance, type ToolCallContext, type ToolDefinition } from '../../core/plugin-api.js';
 import type { BrowserpawApi, BrowserSession } from '../browserpaw/index.js';
 import { askAi, type AskAi } from './ai.js';
-import { allowedHosts, Engine, NeedsHuman, parseCookies, redactor, type CheckResult, type Credential, type Signs } from './engine.js';
+import { allowedHosts, Engine, NeedsHuman, parseCookies, plainUrl, redactor, type CheckResult, type Credential, type Signs } from './engine.js';
 import { parseTotp } from './totp.js';
 
 let host: PluginHost;
@@ -71,23 +71,29 @@ const metadata = (c: Credential) => ({ credential: c.name, username: c.username 
 // ---------- runs asked for by agents ----------
 
 type Kind = 'check' | 'login' | 'logout';
-interface Outcome { ok: boolean; state: CheckResult['state']; message: string; checkedAt?: string; needsHuman?: boolean }
+interface Outcome { ok: boolean; state: CheckResult['state']; message: string; checkedAt?: string; needsHuman?: boolean; tab?: { tabId: number; url: string }; note?: string }
 interface Job { kind: Kind; startedAt: number; done: Promise<Outcome>; outcome?: Outcome; finishedAt?: number }
 /** Per credential and profile. A result nobody has collected stays, so an agent that calls again gets it instead of a new attempt. */
 const jobs = new Map<string, Job>();
 const failures = new Map<string, number[]>();
 const DOING: Record<Kind, string> = { check: 'checking the login of', login: 'logging in as', logout: 'logging out' };
 
-async function perform(kind: Kind, c: Credential, signs: Signs, profile: string, log: Log): Promise<Outcome> {
+type Agent = Pick<ToolCallContext, 'principal' | 'sessionId'>;
+async function perform(kind: Kind, c: Credential, signs: Signs, profile: string, log: Log, agent: Agent): Promise<Outcome> {
   const signal = AbortSignal.timeout(RUN_MS);
   const session = await bp().acquire(profile, `${DOING[kind]} ${c.name}`, log);
   const engine = new Engine(c, session, makeAi(), (s) => log.info(`login ${c.name} on ${profile}: ${s}`), signal, tuning.settleMs);
   const report = (ok: boolean, r: CheckResult, message: string): Outcome => { saveState(c, profile, r); return { ok, state: r.state, message, checkedAt: new Date(r.at).toISOString() }; };
+  /** The tab the password was typed in is closed; the agent gets a fresh one of its own. */
+  const handOff = async (o: Outcome): Promise<Outcome> => {
+    try { return { ...o, tab: { tabId: await session.openFor(agent, signs.checkUrl), url: plainUrl(signs.checkUrl) }, note: 'This tab is yours: your browser tools use it from now on. Close it when done.' }; }
+    catch (e) { return { ...o, note: `The login is fine, but no tab could be opened for you (${engine.redact((e as Error).message)}). Open the site yourself.` }; }
+  };
   try {
     const before = await engine.check(signs);
     if (kind === 'check') return report(true, before, before.reason);
     if (kind === 'login') {
-      if (before.state === 'in') return report(true, before, `already logged in: ${before.reason}`);
+      if (before.state === 'in') return await handOff(report(true, before, `already logged in: ${before.reason}`));
       if (before.state === 'other') return report(false, before, `another user is logged in to this site; log that one out first. ${before.reason}`);
       await engine.login(signs.checkUrl);
     } else {
@@ -97,7 +103,8 @@ async function perform(kind: Kind, c: Credential, signs: Signs, profile: string,
     }
     const after = await engine.check(signs);
     const ok = after.state === (kind === 'login' ? 'in' : 'out');
-    return report(ok, after, `${ok ? (kind === 'login' ? 'logged in' : 'logged out') : `the ${kind} ran, but the check afterwards says otherwise`}: ${after.reason}`);
+    const done = report(ok, after, `${ok ? (kind === 'login' ? 'logged in' : 'logged out') : `the ${kind} ran, but the check afterwards says otherwise`}: ${after.reason}`);
+    return ok && kind === 'login' ? await handOff(done) : done;
   } catch (e) {
     const message = signal.aborted ? `timed out after ${RUN_MS / 60_000} minutes` : engine.redact((e as Error).message);
     if (kind !== 'check') saveState(c, profile, { state: 'unknown', reason: `${kind} failed: ${message}`, at: Date.now() });
@@ -105,7 +112,7 @@ async function perform(kind: Kind, c: Credential, signs: Signs, profile: string,
   } finally { await engine.close(); await session.release(); }
 }
 
-async function run(kind: Kind, c: Credential, profile: string, call: Pick<ToolCallContext, 'signal' | 'log' | 'principal'>): Promise<Outcome | { inProgress: true; message: string }> {
+async function run(kind: Kind, c: Credential, profile: string, call: Pick<ToolCallContext, 'signal' | 'log' | 'principal' | 'sessionId'>): Promise<Outcome | { inProgress: true; message: string }> {
   const signs = signsOf(c);
   if (!signs) throw new Error(`the setup of credential ${c.name} is not finished; an admin must complete it on the BrowserPaw Login page`);
   const key = `${c.name}\0${profile}`;
@@ -121,7 +128,7 @@ async function run(kind: Kind, c: Credential, profile: string, call: Pick<ToolCa
       if (recent.length >= MAX_FAILS) throw new Error(`logging in as ${c.name} failed ${recent.length} times in a row; refused for ${Math.ceil((recent[0]! + FAIL_WINDOW_MS - Date.now()) / 60_000)} more minutes so the account is not locked. Tell the user`);
     }
     call.log.info(`login: ${kind} ${c.name} on profile ${profile}, asked by ${call.principal ?? 'unknown'}`);
-    const j: Job = { kind, startedAt: Date.now(), done: perform(kind, c, signs, profile, call.log).then((o) => {
+    const j: Job = { kind, startedAt: Date.now(), done: perform(kind, c, signs, profile, call.log, { principal: call.principal, sessionId: call.sessionId }).then((o) => {
       if (kind === 'login') { if (o.ok) failures.delete(key); else failures.set(key, [...(failures.get(key) ?? []), Date.now()].slice(-MAX_FAILS)); }
       return o;
     }) };
@@ -305,10 +312,10 @@ const credentialSchema = {
 const plugin: MControlProgramPlugin = {
   id: 'login',
   name: 'BrowserPaw Login',
-  version: '0.2.0',
+  version: '0.3.0',
   navOrder: 41,
   description: 'Website logins for BrowserPaw profiles. An AI service logs the browser in and out and tells whether a user is logged in; agents can ask for that but never see the credentials, and can\'t touch the browser meanwhile.',
-  dependencies: { browserpaw: '^0.5.0' },
+  dependencies: { browserpaw: '^0.6.0' },
   init(h) { host = h; },
   globalConfigSchema: { type: 'object', properties: {
     credentials: { type: 'array', title: 'Credentials', items: credentialSchema, default: [] },
@@ -365,13 +372,13 @@ const plugin: MControlProgramPlugin = {
           handler: () => text(JSON.stringify(mine().map((c) => ({ ...metadata(c), ready: !!signsOf(c), profiles: profilesFor(c).map((p) => { const st = lastState(c, p); return { profile: p, lastState: st?.state ?? 'unknown', ...(st ? { lastCheckedAt: new Date(st.at).toISOString() } : {}) }; }) })), null, 2)) },
         { name: 'status', description: 'Is this user logged in to the site, in this browser? Loads the site and looks. state: in, out, other (a different user) or unknown. A result under a minute old is reused unless fresh is true.', annotations: { readOnlyHint: true },
           inputSchema: { ...target, fresh: z.boolean().optional().describe('Check again even if the last check is recent') }, handler: doing('check') },
-        { name: 'login', description: 'Log this user in to the site in a browser profile, including MFA. Does nothing if already logged in. Can take a few minutes: if it answers inProgress, call it again with the same arguments for the result. Your browser tools for the profile are refused until it is done.', annotations: { destructiveHint: false, idempotentHint: true },
+        { name: 'login', description: 'Log this user in to the site in a browser profile, including MFA. Does nothing if already logged in. Leaves the site open in a new tab for you and returns its tabId. Can take a few minutes: if it answers inProgress, call it again with the same arguments for the result. Your browser tools for the profile are refused until it is done.', annotations: { destructiveHint: false, idempotentHint: true },
           inputSchema: target, handler: doing('login') },
         { name: 'logout', description: 'Log this user out of the site in a browser profile. Does nothing if already logged out. If it answers inProgress, call it again for the result.', annotations: { idempotentHint: true },
           inputSchema: target, handler: doing('logout') },
       ],
       instructions: `Website logins (BrowserPaw Login):
-- When a site in a BrowserPaw profile needs a login, call {prefix}_list to see whether there is a credential for it, then {prefix}_login. Never ask the user for a password, and don't type credentials yourself.
+- When a site in a BrowserPaw profile needs a login, call {prefix}_list to see whether there is a credential for it, then {prefix}_login. Never ask the user for a password, and don't type credentials yourself. It returns a tab with the site open and logged in: go on in that one instead of opening another.
 - {prefix}_status tells whether the user is logged in. While a login, logout or check runs, browser tools for that profile are refused; wait and try again.
 - If a login fails, tell the user what it said. Don't retry over and over: sites lock accounts.`,
       status: () => ({ credentials: mine().map((c) => ({ name: c.name, ready: !!signsOf(c) })) }),

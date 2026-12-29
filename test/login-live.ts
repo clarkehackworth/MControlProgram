@@ -56,6 +56,13 @@ try {
   const use = async (i: any, tool: string, args: any = {}) => { const r = await i.tools.find((t: any) => t.name === tool).handler(args, { principal: 'agent', sessionId: 'agent-1', signal: new AbortController().signal, log }); return { error: !!r.isError, text: r.content.map((c: any) => c.text ?? '').join('') as string }; };
   const ask = async (tool: string, args: any) => { let r: any; do { r = JSON.parse((await use(logins, tool, args)).text); } while (r.inProgress); return r; };
 
+  const handedOff = async (credential: string) => {
+    for (const how of [/^logged in/, /^already logged in/]) {
+      const r = await ask('login', { credential }); assert.equal(r.state, 'in', r.message); assert.match(r.message, how);
+      assert.match((await use(agent, 'chrome_get_markdown')).text, /Welcome back, bob/, 'the agent\'s next call lands in the tab it was given');
+      const closed = await use(agent, 'chrome_close_tabs', { tabIds: [r.tab.tabId] }); assert.ok(!closed.error, closed.text);
+    }
+  };
   await step('the AI service answers', () => on(login, 'test_ai', {}));
   await use(agent, 'chrome_navigate', { url: `${base}/login`, newTab: true });
   const capture = await use(agent, 'chrome_network_capture', { action: 'start', needResponseBody: true });
@@ -77,7 +84,7 @@ try {
     assert.equal((await ask('status', { credential: 'bob', fresh: true })).state, 'in');
     assert.equal((await ask('logout', { credential: 'bob' })).state, 'out'); assert.equal(sessions.size, 0);
     assert.equal((await ask('status', { credential: 'bob', fresh: true })).state, 'out');
-    assert.equal((await ask('login', { credential: 'bob' })).state, 'in');
+    await handedOff('bob');
   });
   await step('a session that expired on the server is noticed', async () => { sessions.clear(); assert.equal((await ask('status', { credential: 'bob', fresh: true })).state, 'out'); });
   }
@@ -86,6 +93,9 @@ try {
       sessions.clear(); sessions.add('cookiesession1');
       await setup(name, 'setup_start', 'setup_test', 'setup_confirm_in', 'setup_logout', 'setup_confirm_out', 'setup_verify'); await on(login, 'setup_close', { name });
     });
+  if (part('tokens')) await step('login hands the agent a logged-in tab', async () => {
+    sessions.add('cookiesession1'); await ask('logout', { credential: 'cookie' }); sessions.add('cookiesession1'); await handedOff('cookie');
+  });
   if (part('tokens')) await step('a block rule wins over the token header', async () => {
     const tabs = JSON.parse((await use(agent, 'get_windows_and_tabs')).text).windows.flatMap((w: any) => w.tabs);
     const get = async () => (await use(agent, 'chrome_javascript', { tabId: tabs.find((t: any) => t.url.startsWith(base)).tabId, code: `return await fetch('/api').then((r) => r.text(), () => 'BLOCKED')` })).text;
