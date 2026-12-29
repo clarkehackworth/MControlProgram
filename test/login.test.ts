@@ -97,7 +97,8 @@ function fakeSite(opts: { host?: string; frameHost?: string } = {}) {
       default: return err(`unexpected ${tool}`);
     }
   };
-  return { s, call, authHeader: async () => {} };
+  const handed: any[] = [];
+  return { s, call, authHeader: async () => {}, handed, openFor: async (agent: any, url: string) => { if (handed.length === 2) throw new Error('no window'); handed.push([agent.principal, agent.sessionId, url]); return 70 + handed.length; } };
 }
 const cred = (over = {}) => ({ name: 'bob', kind: 'password' as const, loginUrl: 'https://site.test/login', profiles: ['p'], username: 'bob', password: PASSWORD, mfa: 'totp' as const, totpSecret: SEED, ...over });
 /** Answers from a script, or as a sensible model would; records all it was shown. */
@@ -162,7 +163,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   let held: string | undefined, delay = 0; const labels: string[] = [];
   const c: any = cred();
   const bp = { profileNames: () => ['p', 'q'], exposedOn: (s: string) => (s === 's' ? ['p'] : []), ai: () => ({ url: 'u', key: '', model: 'm' }),
-    acquire: async (_p: string, label: string) => { if (held) throw new Error(`busy: ${held}`); held = label; labels.push(label); return { call: async (t: string, a: any) => { if (delay) await sleep(delay); return site.call(t, a); }, relabel() {}, authHeader: site.authHeader, release: async () => { held = undefined; } }; } };
+    acquire: async (_p: string, label: string) => { if (held) throw new Error(`busy: ${held}`); held = label; labels.push(label); return { call: async (t: string, a: any) => { if (delay) await sleep(delay); return site.call(t, a); }, relabel() {}, authHeader: site.authHeader, openFor: site.openFor, release: async () => { held = undefined; } }; } };
   plugin.init!({ ...makeHost(plugin), config: () => ({ credentials: [c] }), dep: () => bp as any });
   login.setAi(() => ai.ask); login.tuning.settleMs = 1;
   const act = async (k: string) => { await (plugin.globalActions as any)[k].run({ name: 'bob', profile: 'p' }, { log: quiet }); for (;;) { const v: any = await (plugin.globalActions as any).setup_state.run({ name: 'bob' }); if (!v.busy) return v; await sleep(5); } };
@@ -170,7 +171,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const reseed = (n: number) => { c.totpSecret = site.s.seed = 'ABCDEFGH'[n]!.repeat(16); };
   const make = (serverId = 's') => plugin.create({ instanceId: 'i', serverId, config: { credentials: ['bob'] }, log: quiet, dep: () => bp } as any) as any;
   const inst = make();
-  const use = async (name: string, args: any = {}, i = inst) => { const r = await i.tools.find((t: any) => t.name === name).handler({ credential: 'bob', ...args }, { principal: 'a', signal: never(), log: quiet }); try { return { ...JSON.parse(r.content[0].text), isError: !!r.isError }; } catch { return { text: r.content[0].text, isError: !!r.isError }; } };
+  const use = async (name: string, args: any = {}, i = inst) => { const r = await i.tools.find((t: any) => t.name === name).handler({ credential: 'bob', ...args }, { principal: 'a', sessionId: 'a-1', signal: never(), log: quiet }); try { return { ...JSON.parse(r.content[0].text), isError: !!r.isError }; } catch { return { text: r.content[0].text, isError: !!r.isError }; } };
 
   assert.deepEqual((plugin.create({ instanceId: 'z', serverId: 's', config: { credentials: [] }, log: quiet } as any) as any).tools, [], 'nothing exposed, no tools');
   assert.match((await use('login')).text, /setup of credential bob is not finished/);
@@ -191,8 +192,9 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   for (const s of [PASSWORD, c.totpSecret]) assert.ok(!JSON.stringify(row).includes(s));
   assert.equal((await use('status')).cached, true);
   assert.deepEqual([(await use('status', { fresh: true })).state, held], ['in', undefined]);
-  assert.match((await use('login')).message, /already logged in/);
-  assert.equal((await use('logout')).state, 'out');
+  const already = await use('login'); assert.match(already.message, /already logged in/);
+  assert.equal(already.tab.tabId, 71); assert.deepEqual(site.handed[0].slice(0, 2), ['a', 'a-1'], 'the tab is opened as the agent'); assert.equal(site.s.tabs.size, 1, 'the plugin\'s own tabs are closed');
+  const out = await use('logout'); assert.equal(out.state, 'out'); assert.equal(out.tab, undefined);
   assert.match((await use('status', { profile: 'q' })).text, /can't be used in profile/);
   assert.match((await use('login', {}, make('other-server'))).text, /not paired with any browser profile available here/);
 
@@ -201,8 +203,9 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const first = await use('login'); assert.equal(first.inProgress, true); assert.ok(!first.isError);
   assert.match((await use('logout')).message, /busy logging in as bob/);
   let r: any; for (let i = 0; i < 4000 && !(r = await use('login')).state; i++) await sleep(5);
-  assert.equal(r.state, 'in'); assert.equal(labels.length - before, 1, 'logged in once');
+  assert.equal(r.state, 'in'); assert.equal(labels.length - before, 1, 'logged in once'); assert.equal(r.tab.tabId, 72);
   delay = 0; login.tuning.toolWaitMs = 45_000;
+  const noTab = await use('login'); assert.ok(noTab.ok && !noTab.isError && /no tab could be opened/.test(noTab.note), 'a failed hand-off does not fail the login');
 
   // failures: three in a row, then refused without touching the site
   await use('logout'); c.password = 'changed-meanwhile';
