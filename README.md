@@ -34,6 +34,8 @@ BrowserPaw has its own URL access rules (allow, ask or deny by default), pushed 
 
 ![BrowserPaw plugin: browser hosts, profiles, URL access rules and request log](docs/images/browserpaw.png)
 
+**BrowserPaw Login** — website logins (password with TOTP, cookies, bearer tokens) for those profiles. An AI service you choose operates the login page; agents can ask who is logged in, log in and log out, but never see the credentials, and can't touch the browser while it happens.
+
 ## Architecture
 
 ```text
@@ -344,7 +346,7 @@ Things worth knowing before you write a real one:
 ```
 src/core      config, sqlite, crypto, logger, secrets, plugin API + loader, store
 src/mcp       runtime (one Express app + MCP sessions per server), OAuth provider, manager
-src/plugins   built-in ssh, adb, web, mcp, browserpaw, git and sandbox plugins
+src/plugins   built-in ssh, adb, web, mcp, browserpaw, login, git and sandbox plugins
 src/admin     REST API for the UI
 web/          Vite + React admin UI
 test/         node:test unit tests (npm test); npm run test:ssh runs live ssh tests against a throwaway sshd

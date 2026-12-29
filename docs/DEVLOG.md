@@ -2,6 +2,10 @@
 
 ## TODO
 
+### BrowserPaw Login: codes by SMS or e-mail
+
+Only TOTP is automatic. A code sent by SMS or e-mail needs a person: pause the run (the `needsHuman` path in `src/plugins/login/engine.ts`, marked `TODO(sms)`), ask for the code on the setup page or through an approval, then fill it in as `{{code}}`. The lock must outlast the wait, and an agent's call should answer `inProgress` meanwhile.
+
 ### GitHub plugin (proposed 2026-11-02)
 
 Goal: agents work with GitHub through MCP without ever seeing SSH keys or tokens, with gating per repo and per kind of operation.

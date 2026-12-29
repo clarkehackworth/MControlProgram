@@ -17,6 +17,8 @@ import { Readable } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import * as policy from './policy.js';
 import type { BridgeCall } from './policy.js';
+import { agentCall, assertFree, lock } from './lock.js';
+import { randomUUID } from 'node:crypto';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { MControlProgramPlugin, PluginContext, PluginHost, PluginInstance, PluginActionContext, ToolDefinition, ToolResult } from '../../core/plugin-api.js';
 import { text, errorResult, effective } from '../../core/plugin-api.js';
@@ -28,7 +30,7 @@ import { sp } from './platform.js';
 
 interface HostCfg { name: string; sshHost: string; os?: Os | 'auto'; browser?: Browser; description?: string; browserpawDir?: string; native?: boolean; manual?: boolean; homeDir?: string; bridgeHost?: string; bridgeToken?: string; repoUrl?: string; extensionDir?: string; chromium?: string; profilesDir?: string; env?: string }
 interface ProfileCfg { name: string; host: string; description?: string; bridgePort?: number; headless?: boolean; autoStart?: boolean; proxy?: string; proxyBypass?: string; pwnfoxColor?: PwnfoxColor; extraArgs?: string }
-interface GlobalCfg { hosts: HostCfg[]; profiles: ProfileCfg[]; startTimeoutSec: number; callTimeoutMs: number }
+interface GlobalCfg { hosts: HostCfg[]; profiles: ProfileCfg[]; startTimeoutSec: number; callTimeoutMs: number; aiUrl?: string; aiKey?: string; aiModel?: string }
 interface Cfg { profiles: string[]; profilesDisabled?: string[]; allowTools: string[]; denyTools: string[]; idleDisconnectSec: number }
 type Log = PluginContext['log'];
 interface CachedTool { name: string; title?: string; description?: string; inputSchema?: Record<string, any>; annotations?: ToolDefinition['annotations'] }
@@ -278,6 +280,82 @@ async function connectBridge(ssh: SshApi, h: HostCfg, bridge: NonNullable<Status
   } catch (e) { t.close(); throw e; }
 }
 
+/** Connect to a profile's bridge, starting the browser if allowed, and make it enforce the current URL policy. */
+async function openProfile(ssh: SshApi, g: GlobalCfg, name: string, log: Log) {
+  const { p, h } = lookup(g, name);
+  let st = await status(ssh, h, p, log);
+  if (!st.bridge) {
+    if (p.autoStart === false) throw new Error(`profile ${name} is not running and "Start on demand" is off; ask an admin to start it`);
+    st = await startProfile(ssh, h, p, g.startTimeoutSec, log);
+  }
+  const { client, call } = await connectBridge(ssh, h, st.bridge!, log);
+  // Fail closed: no tool call reaches a browser that isn't enforcing the current URL policy.
+  try { await policy.push(name, call); } catch (e) { await client.close().catch(() => {}); throw e; }
+  return { client, call, port: st.bridge!.port };
+}
+
+/** Exclusive use of one profile's browser. */
+export interface BrowserSession {
+  /** Call any BrowserPaw tool (also those hidden from agents). The URL policy's block rules apply; an `ask` counts as approved, so only pass URLs an admin has chosen. */
+  call(tool: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult>;
+  /** Make the browser send `value` as the Authorization header to these hosts until it closes; null stops that. */
+  authHeader(hosts: string[], https: boolean, value: string | null): Promise<void>;
+  /** Change what refused agents are told. */
+  relabel(label: string): void;
+  release(): Promise<void>;
+}
+/** For plugins that depend on browserpaw. */
+export interface BrowserpawApi {
+  profileNames(): string[];
+  /** Profiles whose browser tools agents of this MCP server have. */
+  exposedOn(serverId: string): string[];
+  /** Keep agents out of the profile and get the only handle that can drive it. Always release it. */
+  acquire(profile: string, label: string, log: Log): Promise<BrowserSession>;
+  /** The AI service from the plugin's settings (OpenAI-style API); undefined until it is set up. */
+  ai(): { url: string; key: string; model: string } | undefined;
+}
+/** Running instances → what they expose. */
+const exposed = new Map<string, { serverId: string; names: string[] }>();
+const currentConfig = () => ({ ...plugin.defaultGlobalConfig, ...host.config() }) as GlobalCfg;
+const api: BrowserpawApi = {
+  profileNames: () => currentConfig().profiles.map((p) => p.name),
+  exposedOn: (serverId) => [...new Set([...exposed.values()].filter((x) => x.serverId === serverId).flatMap((x) => x.names))],
+  async acquire(profile, label, log) {
+    const g = currentConfig();
+    lookup(g, profile);
+    const held = await lock(profile, label);
+    try {
+      const { client, call } = await openProfile(host.dep<SshApi>('ssh'), g, profile, log);
+      // its own tab affinity, never an agent's; an admin configured the URLs, which answers any `ask`
+      const who = { principal: 'mcontrolprogram', sessionId: randomUUID(), ask: async () => 'admin configuration' };
+      let released = false;
+      return {
+        async call(tool, args, signal) {
+          if (released) throw new Error('this browser session has ended');
+          const prepared = await policy.prepareCall(profile, tool, args, who);
+          await policy.ensureSynced(profile, call);
+          return await client.callTool({ name: tool, arguments: prepared }, undefined, { signal, timeout: g.callTimeoutMs }) as unknown as ToolResult;
+        },
+        async authHeader(hosts, https, value) {
+          if (released) throw new Error('this browser session has ended');
+          const r = await call('PUT', '/url-policy/auth-header', { hosts, https, value }).catch((e) => { throw new Error(/no URL policy support/.test((e as Error).message) ? 'this browser runs a BrowserPaw build that can\'t send tokens as a header; update its checkout and rebuild' : (e as Error).message); });
+          if (r?.status !== 'success') throw new Error(`the browser did not accept the token header: ${r?.error ?? 'no answer'}`);
+        },
+        relabel: held.relabel,
+        async release() {
+          if (released) return;
+          released = true;
+          try { await policy.pull(profile, call); await client.close(); } catch { /* browser gone */ } finally { held.release(); }
+        },
+      };
+    } catch (e) { held.release(); throw e; }
+  },
+  ai() {
+    const { aiUrl, aiKey, aiModel } = currentConfig();
+    return aiUrl && aiModel ? { url: aiUrl.replace(/\/+$/, ''), key: aiKey ?? '', model: aiModel } : undefined;
+  },
+};
+
 /** Read or change site credentials and browser identity: only exposed when an admin lists them. */
 const OPT_IN_TOOLS = new Set(['chrome_cookies', 'chrome_storage', 'chrome_debug']);
 
@@ -347,10 +425,11 @@ function lookup(g: GlobalCfg, profile: string) {
 const plugin: MControlProgramPlugin = {
   id: 'browserpaw',
   name: 'BrowserPaw',
-  version: '0.3.0',
+  version: '0.4.0',
   navOrder: 40,
   description: 'Run isolated Chromium profiles with the BrowserPaw extension on SSH hosts and give agents their browser tools. MControlProgram sets up the profiles, launches Chromium and tunnels to the bridge; agents never get SSH access or the bridge token. Hosts without ssh can be "manual": the admin runs the shown setup script and MControlProgram reaches the bridge over http.',
   dependencies: { ssh: '^0.2.0', web: '^0.2.0' },
+  api,
   init(h) { host = h; policy.init(h); Object.assign(plugin.globalActions!, policy.actions); },
   globalConfigSchema: {
     type: 'object',
@@ -359,6 +438,9 @@ const plugin: MControlProgramPlugin = {
       profiles: { type: 'array', title: 'Profiles', description: 'Each profile is its own Chromium user-data-dir (cookies, logins) with its own BrowserPaw bridge.', items: profileSchema, default: [] },
       startTimeoutSec: { type: 'integer', title: 'Start timeout (seconds)', default: 45 },
       callTimeoutMs: { type: 'integer', title: 'Tool call timeout (ms)', default: 120000 },
+      aiUrl: { type: 'string', title: 'AI service URL', description: 'OpenAI-style API base, e.g. https://api.openai.com/v1 or http://litellm.lan:4000/v1. Used by BrowserPaw Login to log in and to tell whether a user is logged in. It is sent the text and addresses of the pages involved, never passwords, codes, tokens or cookies.', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
+      aiKey: { type: 'string', title: 'AI service API key', format: 'password', 'x-secret': true },
+      aiModel: { type: 'string', title: 'AI model', description: 'Model name as the service knows it' },
     },
   },
   defaultGlobalConfig: { hosts: [], profiles: [], startTimeoutSec: 45, callTimeoutMs: 120000 },
@@ -448,18 +530,10 @@ const plugin: MControlProgramPlugin = {
       let p = connecting.get(name);
       if (!p) {
         p = (async () => {
-          const { p: prof, h } = lookup(g, name);
-          let st = await status(ssh, h, prof, ctx.log);
-          if (!st.bridge) {
-            if (prof.autoStart === false) throw new Error(`profile ${name} is not running and "Start on demand" is off; ask an admin to start it`);
-            st = await startProfile(ssh, h, prof, g.startTimeoutSec, ctx.log);
-          }
-          const { client: cl, call } = await connectBridge(ssh, h, st.bridge!, ctx.log);
-          // Fail closed: no tool call reaches a browser that isn't enforcing the current URL policy.
-          try { await policy.push(name, call); } catch (e) { await cl.close().catch(() => {}); throw e; }
+          const { client: cl, call, port } = await openProfile(ssh, g, name, ctx.log);
           cl.onclose = () => { const cur = conns.get(name); if (cur?.client === cl) { conns.delete(name); void policy.pull(name, call); } };
           conns.set(name, { client: cl, call, lastUsed: Date.now() });
-          ctx.log.connection(`browserpaw ${name}: connected (bridge port ${st.bridge!.port})`);
+          ctx.log.connection(`browserpaw ${name}: connected (bridge port ${port})`);
           if (await refreshToolCache(cl, name).catch(() => false)) rebuild();
           return cl;
         })().finally(() => connecting.delete(name));
@@ -517,8 +591,9 @@ const plugin: MControlProgramPlugin = {
           try {
             const { profile, ...rest } = args ?? {};
             const name = pick(profile);
+            assertFree(name);
             const prepared = await policy.prepareCall(name, t.name, rest, call);
-            const run = async () => (await (await client(name)).callTool({ name: t.name, arguments: prepared }, undefined, { signal: call.signal, timeout: g.callTimeoutMs })) as unknown as ToolResult;
+            const run = () => agentCall(name, call.signal, async (signal) => (await (await client(name)).callTool({ name: t.name, arguments: prepared }, undefined, { signal, timeout: g.callTimeoutMs })) as unknown as ToolResult);
             try { return await run(); } catch (e) {
               // The browser (and so its bridge) restarted: our connection is stale, drop it. Repeat the call only
               // if it cannot have run: session unknown, nothing listening, or another profile's bridge on that port.
@@ -546,6 +621,7 @@ const plugin: MControlProgramPlugin = {
 - Close tabs you opened when done.
 - The administrator's URL policy applies to everything the browser loads (see {prefix}_policy). Blocked URLs fail; tell the user, and don't look for workarounds.`,
       start() {
+        exposed.set(ctx.instanceId, { serverId: ctx.serverId, names });
         // Learn tools from profiles that are already running; never launch browsers at gateway start.
         for (const n of names) if (cachedTools(n).length === 0) {
           const { p, h } = lookup(g, n);
@@ -562,6 +638,7 @@ const plugin: MControlProgramPlugin = {
         }, 30_000).unref();
       },
       async stop() {
+        exposed.delete(ctx.instanceId);
         clearInterval(reaper); clearInterval(puller); unlisten?.();
         await Promise.all([...conns].map(([n, c]) => policy.pull(n, c.call)));
         for (const c of conns.values()) await c.client.close().catch(() => {});
