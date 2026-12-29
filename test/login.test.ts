@@ -212,7 +212,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   c.username = 'alice'; assert.match((await use('status', { fresh: true })).text, /not finished/, 'another account needs a new setup');
 });
 
-test('browserpaw lock: covers every instance, waits for running calls, is released, and hands out the only handle', { timeout: 60_000 }, async () => {
+test('browserpaw lock: covers every instance, waits for running calls, is released, and hands out the only handle', { timeout: 60_000 }, async (t) => {
   let gate: Promise<void> | undefined; const ran: string[] = [];
   const bridge = http.createServer((req, res) => {
     let raw = ''; req.on('data', (d) => (raw += d)).on('end', async () => {
@@ -229,11 +229,14 @@ test('browserpaw lock: covers every instance, waits for running calls, is releas
     });
   });
   await new Promise<void>((r) => bridge.listen(0, '127.0.0.1', r));
+  t.after(() => { bridge.closeAllConnections(); bridge.close(); }); // a failure must not hang the run
   const bp = plugins.get('browserpaw')!, api = bp.api as import('../src/plugins/browserpaw/index.js').BrowserpawApi;
-  const config = { ...bp.defaultGlobalConfig, hosts: [{ name: 'm', manual: true, bridgeHost: '127.0.0.1', bridgeToken: 'tok' }], profiles: [{ name: 'locked', host: 'm', bridgePort: (bridge.address() as AddressInfo).port }], aiUrl: 'http://ai/v1/', aiKey: 'k', aiModel: 'm' };
+  const config = { ...bp.defaultGlobalConfig, hosts: [{ name: 'm', manual: true, bridgeHost: '127.0.0.1', bridgeToken: 'tok' }], profiles: [{ name: 'locked', host: 'm', bridgePort: (bridge.address() as AddressInfo).port }] };
   pluginConfig.savePlain('browserpaw', config);
-  assert.deepEqual(api.ai(), { url: 'http://ai/v1', key: 'k', model: 'm' });
-  assert.ok(!JSON.stringify(pluginConfig.redacted('browserpaw')).includes('"k"'));
+  pluginConfig.savePlain('login', { credentials: [], aiUrl: 'http://ai/v1/', aiKey: 'k', aiModel: 'm' });
+  plugins.get('login')!.init!(makeHost(plugins.get('login')!)); // the test above gave it a fake host
+  assert.deepEqual((await plugins.get('login')!.globalActions!.overview!.run({}, {} as any)).ai, { url: 'http://ai/v1', model: 'm' });
+  assert.ok(!JSON.stringify([pluginConfig.raw('login'), pluginConfig.redacted('login')]).includes('"k"'));
   const make = async (id: string) => { const i: any = await bp.create({ instanceId: id, instanceName: id, serverId: `srv-${id}`, log: quiet, dep: depResolver(bp), global: () => ({}) as any, config: { ...bp.defaultConfig, profiles: ['locked'] }, pluginConfig: config } as any); i.start(); for (let n = 0; n < 100 && i.tools.length < 3; n++) await sleep(20); return i; };
   const [a, b] = [await make('a'), await make('b')];
   const call = (i: any) => i.tools.find((t: any) => t.name === 'chrome_read_dom').handler({}, { principal: 'agent', signal: never() });

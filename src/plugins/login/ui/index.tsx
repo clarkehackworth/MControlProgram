@@ -160,6 +160,8 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
   const [o, setO] = useState<Overview>()
   const [editing, setEditing] = useState<any>()
   const [ai, setAi] = useState<string>()
+  const [settings, setSettings] = useState<any>() // the AI settings being edited
+  const { credentials: _, ...aiFields } = plugin.globalConfigSchema.properties, aiSchema = { type: 'object', properties: aiFields }
   const { run, error, busy } = useAction()
   const load = useCallback(() => act<Overview>('overview').then(setO).catch(() => {}), [])
   useEffect(() => { void load(); const t = setInterval(() => void load(), 5000); return () => clearInterval(t) }, [load])
@@ -169,10 +171,11 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
     <div className="card">
       <div className="row between">
         <h2 style={{ margin: 0 }}>AI service</h2>
-        {o.ai && <button disabled={busy} onClick={() => void run(async () => { setAi(undefined); const r = await act<{ ms: number }>('test_ai'); setAi(`It answered in ${(r.ms / 1000).toFixed(1)} s.`) })}>{busy ? 'Testing…' : 'Test'}</button>}
+        <div className="row">{o.ai && <button disabled={busy} onClick={() => void run(async () => { setAi(undefined); const r = await act<{ ms: number }>('test_ai'); setAi(`It answered in ${(r.ms / 1000).toFixed(1)} s.`) })}>{busy ? 'Testing…' : 'Test'}</button>}
+          <button className={o.ai ? '' : 'primary'} onClick={() => { setAi(undefined); setSettings(plugin.globalConfig ?? {}) }}>{o.ai ? 'Edit' : 'Set up'}</button></div>
       </div>
       {o.ai ? <p className="small" style={{ marginBottom: 0 }}><code>{o.ai.model}</code> at <code>{o.ai.url}</code>. It is sent the text and addresses of login pages, never passwords, codes, tokens or cookies.</p>
-        : <Alert kind="err">Not set up. Set the AI service URL, key and model under Plugins → BrowserPaw → Configure.</Alert>}
+        : <Alert kind="err">Not set up. Logins need an AI service: set its URL, key and model.</Alert>}
       {ai && <Alert kind="ok">{ai}</Alert>}{error && <Alert kind="err">{error}</Alert>}
     </div>
     <div className="card">
@@ -187,6 +190,17 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
         {!list.length && <tr><td colSpan={4} className="muted">None yet. Start with “Set up login…” above.</td></tr>}
       </tbody></table>
     </div>
+    {settings && <Modal title="AI service" onClose={() => setSettings(undefined)}>
+      <SchemaForm schema={aiSchema} value={settings} onChange={setSettings} />
+      <div className="row between" style={{ marginTop: 12 }}>
+        <button onClick={() => setSettings(undefined)}>Cancel</button>
+        <button className="primary" disabled={busy || !!schemaError(aiSchema, settings)} title={schemaError(aiSchema, settings)} onClick={() => void run(async () => {
+          await api('/plugins/login/config', { method: 'PUT', body: { ...await stored(), ...Object.fromEntries(Object.keys(aiFields).map((k) => [k, settings[k]])) } })
+          setSettings(undefined); await reload(); await load()
+        })}>Save</button>
+      </div>
+      {error && <Alert kind="err">{error}</Alert>}
+    </Modal>}
     {editing && <Wizard schema={plugin.globalConfigSchema.properties.credentials.items} profiles={o.profiles} initial={editing} onClose={() => { setEditing(undefined); void load(); void reload() }} reload={reload} />}
   </>
 }

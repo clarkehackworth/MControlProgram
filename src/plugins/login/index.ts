@@ -1,6 +1,6 @@
 /**
  * BrowserPaw Login: stores website credentials and logs BrowserPaw profiles in and out with the help of an AI service
- * (set on the browserpaw plugin). Agents can ask who is logged in, log in and log out; they never see a secret, and the
+ * (set in this plugin's configuration). Agents can ask who is logged in, log in and log out; they never see a secret, and the
  * profile is locked against their browser tools while this plugin uses it (browserpaw's `acquire`).
  */
 import { createHash } from 'node:crypto';
@@ -24,9 +24,13 @@ const MAX_FAILS = 3, FAIL_WINDOW_MS = 15 * 60_000;
 /** Changed by tests only. */
 export const tuning = { settleMs: 900, toolWaitMs: TOOL_WAIT_MS };
 
+function aiService() {
+  const { aiUrl, aiKey, aiModel } = host.config();
+  return aiUrl && aiModel ? { url: String(aiUrl).replace(/\/+$/, ''), key: String(aiKey ?? ''), model: String(aiModel) } : undefined;
+}
 let makeAi: () => AskAi = () => {
-  const cfg = bp().ai();
-  if (!cfg) throw new Error('no AI service is set up: an admin must set its URL and model under Plugins → BrowserPaw → Configure');
+  const cfg = aiService();
+  if (!cfg) throw new Error('no AI service is set up: an admin must set its URL and model under BrowserPaw Login → AI service');
   return askAi(cfg);
 };
 /** For tests. */
@@ -187,7 +191,7 @@ const hidden = (title: string, run: Action['run']): Action => ({ title, hidden: 
 
 const setupActions: Record<string, Action> = {
   overview: hidden('Credential status', async () => ({
-    ai: (() => { const a = bp().ai(); return a ? { url: a.url, model: a.model } : null; })(),
+    ai: (() => { const a = aiService(); return a ? { url: a.url, model: a.model } : null; })(),
     profiles: bp().profileNames(),
     credentials: Object.fromEntries(credentials().map((c) => {
       const v = signsOf(c);
@@ -301,12 +305,17 @@ const credentialSchema = {
 const plugin: MControlProgramPlugin = {
   id: 'login',
   name: 'BrowserPaw Login',
-  version: '0.1.0',
+  version: '0.2.0',
   navOrder: 41,
   description: 'Website logins for BrowserPaw profiles. An AI service logs the browser in and out and tells whether a user is logged in; agents can ask for that but never see the credentials, and can\'t touch the browser meanwhile.',
-  dependencies: { browserpaw: '^0.4.0' },
+  dependencies: { browserpaw: '^0.5.0' },
   init(h) { host = h; },
-  globalConfigSchema: { type: 'object', properties: { credentials: { type: 'array', title: 'Credentials', items: credentialSchema, default: [] } } },
+  globalConfigSchema: { type: 'object', properties: {
+    credentials: { type: 'array', title: 'Credentials', items: credentialSchema, default: [] },
+    aiUrl: { type: 'string', title: 'AI service URL', description: 'OpenAI-style API base, e.g. https://api.openai.com/v1 or http://litellm.lan:4000/v1. Used to log in and to tell whether a user is logged in. It is sent the text and addresses of the pages involved, never passwords, codes, tokens or cookies.', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
+    aiKey: { type: 'string', title: 'AI service API key', format: 'password', 'x-secret': true },
+    aiModel: { type: 'string', title: 'AI model', description: 'Model name as the service knows it' },
+  } },
   defaultGlobalConfig: { credentials: [] },
   globalActions: setupActions,
   onRenamed(key, from, to) {
