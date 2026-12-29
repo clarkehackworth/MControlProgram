@@ -86,7 +86,7 @@ async function perform(kind: Kind, c: Credential, signs: Signs, profile: string,
   const report = (ok: boolean, r: CheckResult, message: string): Outcome => { saveState(c, profile, r); return { ok, state: r.state, message, checkedAt: new Date(r.at).toISOString() }; };
   /** The tab the password was typed in is closed; the agent gets a fresh one of its own. */
   const handOff = async (o: Outcome): Promise<Outcome> => {
-    try { return { ...o, tab: { tabId: await session.openFor(agent, signs.checkUrl), url: plainUrl(signs.checkUrl) }, note: 'This tab is yours: your browser tools use it from now on. Close it when done.' }; }
+    try { return { ...o, tab: { tabId: await session.openFor(agent, signs.checkUrl), url: plainUrl(signs.checkUrl) }, note: 'This tab is yours: your browser tools use it from now on.' }; }
     catch (e) { return { ...o, note: `The login is fine, but no tab could be opened for you (${engine.redact((e as Error).message)}). Open the site yourself.` }; }
   };
   try {
