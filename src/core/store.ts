@@ -239,6 +239,8 @@ export function propagateRenames(pluginId: string, before: Record<string, any>, 
   }
   const touchedPlugins = new Set<string>(), touchedInstances: { id: string; server: string }[] = [];
   if (!found.length) return { renames: found, touchedPlugins, touchedInstances };
+  // stored secrets are looked up by name when `after` is saved: point the renamed item at its old one
+  for (const r of found) after[r.key].find((x: any) => x?.name === r.to).cloneOf = r.from;
   /** Rewrite `obj` (config shaped by `schema`); `ref(src)` = the rename map for an `x-options-from` source, if it points at us. */
   const rewrite = (obj: any, schema: any, ref: (src: string) => Map<string, string> | undefined): boolean => {
     let hit = false;
