@@ -117,6 +117,7 @@ export function makeHost(p: MControlProgramPlugin): PluginHost {
     kv: { get: (key) => setting.get(k(key)), set: (key, value) => setting.set(k(key), value) },
     secrets: { encrypt, decrypt },
     config: () => pluginConfig.decrypted(p.id),
+    saveConfig: (next) => pluginConfig.savePlain(p.id, next),
     callbackUrl: () => `${config.publicUrl ?? `http://${config.adminHost}:${config.adminPort}`}/api/plugins/${p.id}/callback`,
     global: getGlobalConfig,
     log: new ScopedLogger({ category: `plugin:${p.id}` }),

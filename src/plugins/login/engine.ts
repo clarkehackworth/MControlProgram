@@ -12,7 +12,9 @@ import { nextTotp, parseTotp, totpWaitMs } from './totp.js';
 
 export interface Credential {
   name: string; description?: string; accountType?: string; kind: 'password' | 'cookie' | 'bearer';
-  loginUrl: string; hosts?: string[]; profiles: string[];
+  /** From the credential's site. */
+  loginUrl: string; hosts?: string[];
+  profiles: string[];
   username?: string; password?: string;
   // TODO(sms): codes sent by SMS or e-mail need a person (or an inbox) in the loop. Add 'sms' here, pause the run in the
   // `fail`/needsHuman path below, and let the setup page or an approval supply the code.
@@ -198,7 +200,7 @@ export class Engine {
     for (const url of new Set([pageUrl, await this.frameUrl(el.frameId, pageUrl)]))
       if (!mayReceiveSecrets(this.c, url)) {
         const host = (() => { try { return new URL(url).host; } catch { return 'an unknown frame'; } })();
-        this.step(`Refused to fill in credentials on ${host}: not one of this credential's allowed hosts. Add it if it belongs to the login.`);
+        this.step(`Refused to fill in credentials on ${host}: not one of this site's allowed hosts. Add it if it belongs to the login.`);
         return { refused: `credentials may not be entered on ${host}` };
       }
     if (used.length > 1 || (used[0] !== 'username' && value.trim() !== `{{${used[0]}}}`)) return { refused: 'fill one placeholder per field, with nothing around it' };
@@ -290,7 +292,7 @@ export class Engine {
       for (const k of jar) {
         const host = (k.domain ?? login.hostname).replace(/^\./, '').toLowerCase();
         const url = `${k.secure ? 'https:' : login.protocol}//${host}${k.path ?? '/'}`;
-        if (!mayReceiveSecrets(c, url)) throw new Error(`cookie ${k.name} is for ${host}, which is not one of this credential's allowed hosts`);
+        if (!mayReceiveSecrets(c, url)) throw new Error(`cookie ${k.name} is for ${host}, which is not one of this site's allowed hosts`);
         await this.tool('chrome_cookies', { action: 'set', url, name: k.name, value: k.value, path: k.path ?? '/', ...(k.secure !== undefined ? { secure: k.secure } : {}), ...(k.httpOnly !== undefined ? { httpOnly: k.httpOnly } : {}), ...(k.sameSite ? { sameSite: k.sameSite } : {}), expirationDate: Math.floor(k.expirationDate ?? Date.now() / 1000 + 30 * 86400) });
       }
       this.step(`Set ${jar.length} cookie(s)`);
@@ -306,7 +308,7 @@ export class Engine {
       if (!c.tokenKey) throw new Error('set the localStorage key the site keeps the token under');
       await this.open(c.loginUrl);
       const url = await this.currentUrl();
-      if (!mayReceiveSecrets(c, url)) throw new Error(`the login URL leads to ${new URL(url).host}, which is not one of this credential's allowed hosts`);
+      if (!mayReceiveSecrets(c, url)) throw new Error(`the site's URL leads to ${new URL(url).host}, which is not one of this site's allowed hosts`);
       await this.tool('chrome_storage', { action: 'set', area: 'local', tabId: this.tab, key: c.tokenKey, value: c.token });
       this.step(`Stored the token in localStorage as ${c.tokenKey}`);
       await this.tool('chrome_navigate', { tabId: this.tab, url: landing ?? c.loginUrl });

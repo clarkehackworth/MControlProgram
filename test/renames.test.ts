@@ -37,10 +37,10 @@ test('renaming an inventory item rewrites references everywhere', async () => {
   assert.deepEqual(cmdRules.rules().map((x) => x.host), ['box2']);
 
   // a renamed item keeps its secrets: the page sends placeholders for them
-  pluginConfig.savePlain('login', { credentials: [{ name: 'a', password: 'PW' }] });
-  const c = { credentials: [{ name: 'b', password: '••••••••' }] };
+  pluginConfig.savePlain('login', { sites: [{ name: 's' }], credentials: [{ name: 'a', site: 's', password: 'PW' }] });
+  const c = { sites: [{ name: 's2' }], credentials: [{ name: 'b', site: 's', password: '••••••••' }] };
   propagateRenames('login', pluginConfig.raw('login'), c); pluginConfig.saveFromUi('login', c);
-  assert.deepEqual(pluginConfig.decrypted('login').credentials, [{ name: 'b', password: 'PW' }]);
+  assert.deepEqual(pluginConfig.decrypted('login').credentials, [{ name: 'b', site: 's2', password: 'PW' }]);
 
   // swaps, adds and deletes are not renames
   assert.equal(propagateRenames('ssh', { hosts: [{ name: 'a' }, { name: 'b' }] }, { hosts: [{ name: 'b' }, { name: 'a' }] }).renames.length, 0);

@@ -22,6 +22,7 @@ init(host) { /* keep it: */ h = host; }
 // host.kv          get/set settings private to the plugin (stored as `<plugin id>.<key>`)
 // host.secrets     encrypt/decrypt with MControlProgram's data key (secrets kept outside the config)
 // host.config()    current decrypted plugin-wide config, defaults applied (read at use time)
+// host.saveConfig(cfg) store the plugin-wide config, e.g. to convert an old format in init
 // host.callbackUrl() URL that runs the plugin's `callback` global action (OAuth redirects)
 // host.global()    MControlProgram-wide defaults;  host.log;  host.dep(id) as below
 ```
@@ -234,7 +235,9 @@ Rules live in their own tables (`ssh_rules`, `ssh_policy`), apply live to every 
 
 Stores website logins and uses an AI service to log BrowserPaw profiles in and out. Set the service with **Set up** on the BrowserPaw Login page (or Plugins → BrowserPaw Login → **Configure**): URL of an OpenAI-style API (`…/v1`), key and model.
 
-**Setup** (BrowserPaw Login → **Set up login…**): enter the details and pick a browser, then *test login* (always from the beginning: it first signs that browser out of the allowed hosts) → *login was successful* → log out → *the user is logged out* → *final check*. The AI writes down the signs of both states, and the final check must tell them apart before the credential is `ready`. Changing the login URL, allowed hosts, type or username means doing the setup again. Then add the credential to a server with **Pair server**; that server must expose the browser profile too.
+**Sites**: add the website first: a name, the URL to log in on, and other hosts that may receive its secrets (e.g. for single sign-on). Each credential picks a site, and several can share one. Credentials from before 0.5, which held their own URL and hosts, are converted when the plugin starts.
+
+**Setup** (BrowserPaw Login → **Set up login…**): enter the details, pick the site and a browser, then *test login* (always from the beginning: it first signs that browser out of the allowed hosts) → *login was successful* → log out → *the user is logged out* → *final check*. The AI writes down the signs of both states, and the final check must tell them apart before the credential is `ready`. Changing the site (or its URL or allowed hosts), type or username means doing the setup again. Then add the credential to a server with **Pair server**; that server must expose the browser profile too.
 
 | Credential type | Log in | Log out |
 |---|---|---|
@@ -242,11 +245,11 @@ Stores website logins and uses an AI service to log BrowserPaw profiles in and o
 | `cookie` | The stored cookies are set | Cookies and page storage are cleared |
 | `bearer` | `Authorization: Bearer …` on every request to the allowed hosts until the browser closes (needs a BrowserPaw build with `/url-policy/auth-header`), or a localStorage entry | The header, cookies and page storage are cleared |
 
-Agent tools: `list` (username, account type, description, FQDN, MFA, profiles, last known state), `status` (loads the page recorded in the setup without the cache, waits about 5 seconds and looks. It uses the tab `login` gave the agent if that is still on the site, and returns it to the page it was on unless the user is logged out; else a temporary tab; reused for a minute unless `fresh`), `login` and `logout`. A successful `login` closes the tab it worked in and leaves the site open in a tab that belongs to the calling agent (`tab.tabId`): the one it already had for this login if still open, else a fresh one. Its next browser calls go there. A call that takes longer than 45 s answers `inProgress`; calling again joins the same run. After three failed logins in a row, more are refused for 15 minutes so the account is not locked.
+Agent tools: `list` (site, username, account type, description, FQDN, MFA, profiles, last known state), `status` (loads the page recorded in the setup without the cache, waits about 5 seconds and looks. It uses the tab `login` gave the agent if that is still on the site, and returns it to the page it was on unless the user is logged out; else a temporary tab; reused for a minute unless `fresh`), `login` and `logout`. A successful `login` closes the tab it worked in and leaves the site open in a tab that belongs to the calling agent (`tab.tabId`): the one it already had for this login if still open, else a fresh one. Its next browser calls go there. A call that takes longer than 45 s answers `inProgress`; calling again joins the same run. After three failed logins in a row, more are refused for 15 minutes so the account is not locked.
 
 **What protects the secrets**
 
-- The AI never gets them. It writes `{{username}}`, `{{password}}` or `{{totp}}` and the plugin types the value: only on the login URL's host and the *other allowed hosts* (also checked for frames), never on http for an https login, and passwords only into password fields. Page text can't change that.
+- The AI never gets them. It writes `{{username}}`, `{{password}}` or `{{totp}}` and the plugin types the value: only on the host of the site's URL and its *other allowed hosts* (also checked for frames), never on http for an https login, and passwords only into password fields. Page text can't change that.
 - Page text and addresses (without query strings) do go to the AI service, and so does the username. Known secrets are removed first, also from errors and logs.
 - The profile is locked for the whole run (browserpaw's `acquire`): agents' browser calls are refused, running ones are waited for, and the login uses its own tab. The lock covers calls through MControlProgram, not a person at the browser or someone running BrowserPaw's CLI on that host.
 - Once logged in, agents that may run `chrome_javascript`, network capture or the cookie and storage tools can read what the site keeps in the page, including a bearer token. Hide those tools if that matters.

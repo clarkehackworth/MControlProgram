@@ -165,7 +165,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const c: any = cred();
   const bp = { profileNames: () => ['p', 'q'], exposedOn: (s: string) => (s === 's' ? ['p'] : []), ai: () => ({ url: 'u', key: '', model: 'm' }),
     acquire: async (_p: string, label: string) => { if (held) throw new Error(`busy: ${held}`); held = label; labels.push(label); return { call: async (t: string, a: any) => { if (delay) await sleep(delay); return site.call(t, a); }, relabel() {}, authHeader: site.authHeader, openFor: site.openFor, release: async () => { held = undefined; } }; } };
-  plugin.init!({ ...makeHost(plugin), config: () => ({ credentials: [c] }), dep: () => bp as any });
+  plugin.init!({ ...makeHost(plugin), config: () => { const { loginUrl: url, hosts, ...rest } = c; return { sites: [{ name: 'Site', url, hosts }], credentials: c.gone ? [{ ...rest, site: 'nope' }] : [{ ...rest, site: 'Site' }] }; }, dep: () => bp as any });
   login.setAi(() => ai.ask); login.tuning.settleMs = 1;
   const act = async (k: string) => { await (plugin.globalActions as any)[k].run({ name: 'bob', profile: 'p' }, { log: quiet }); for (;;) { const v: any = await (plugin.globalActions as any).setup_state.run({ name: 'bob' }); if (!v.busy) return v; await sleep(5); } };
   // a fresh seed per login, or each would wait for the next 30 s code
@@ -223,6 +223,20 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const tries = site.s.tries; assert.match((await use('login')).text, /failed 3 times in a row/); assert.equal(site.s.tries, tries);
 
   c.username = 'alice'; assert.match((await use('status', { fresh: true })).text, /not finished/, 'another account needs a new setup');
+  c.username = 'bob'; c.hosts = ['sso.net']; assert.match((await use('status', { fresh: true })).text, /not finished/, 'so does a change to the site');
+  c.gone = true; assert.equal(JSON.parse((await inst.tools[0].handler({}, {})).content[0].text)[0].ready, false, 'a missing site does not break the list');
+});
+
+test('credentials that held their own URL become sites, with their secrets and finished setup', () => {
+  const plugin = plugins.get('login')!, h = makeHost(plugin);
+  const old = [cred({ hosts: ['b.net', 'a.net'] }), cred({ name: 'eve', hosts: ['a.net', 'b.net'] }), cred({ name: 'strict' }), cred({ name: 'port', loginUrl: 'http://nas.lan:5001/' })];
+  pluginConfig.savePlain('login', { credentials: old, aiModel: 'm' });
+  plugin.init!(h);
+  const cfg = h.config();
+  assert.deepEqual(cfg.sites, [{ name: 'site.test', url: 'https://site.test/login', hosts: ['b.net', 'a.net'] }, { name: 'site.test (2)', url: 'https://site.test/login', hosts: [] }, { name: 'nas.lan:5001', url: 'http://nas.lan:5001/', hosts: [] }]);
+  assert.deepEqual(cfg.credentials.map((c: any) => [c.name, c.site, c.password, 'loginUrl' in c, 'hosts' in c]), [['bob', 'site.test', PASSWORD, false, false], ['eve', 'site.test', PASSWORD, false, false], ['strict', 'site.test (2)', PASSWORD, false, false], ['port', 'nas.lan:5001', PASSWORD, false, false]]);
+  assert.equal(cfg.aiModel, 'm'); assert.ok(!JSON.stringify(pluginConfig.raw('login')).includes(PASSWORD), 'still encrypted');
+  assert.equal(login.toSites(cfg), undefined, 'only once');
 });
 
 test('browserpaw lock: covers every instance, waits for running calls, is released, and hands out the only handle', { timeout: 60_000 }, async (t) => {

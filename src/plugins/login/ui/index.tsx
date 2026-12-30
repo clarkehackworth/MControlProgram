@@ -15,7 +15,7 @@ const stageOf = (s?: Setup) => (!s ? 0 : { edit: 1, tested: 1, 'log-out': 2, ver
 const stored = async () => (await api<PluginMeta[]>('/plugins')).find((p) => p.id === 'login')!.globalConfig ?? {}
 
 /** The guided setup: details → test → confirm logged in → confirm logged out → final check. */
-function Wizard({ schema, initial, profiles, onClose, reload }: { schema: any; initial: any; profiles: string[]; onClose: () => void; reload: () => Promise<void> }) {
+function Wizard({ schema, initial, profiles, sites, onClose, reload }: { schema: any; initial: any; profiles: string[]; sites: any[]; onClose: () => void; reload: () => Promise<void> }) {
   const [value, setValue] = useState<any>(initial)
   const [savedAs, setSavedAs] = useState<string | undefined>(initial.name || undefined)
   const [profile, setProfile] = useState<string>(initial.profiles?.[0] ?? '')
@@ -68,12 +68,13 @@ function Wizard({ schema, initial, profiles, onClose, reload }: { schema: any; i
     setSetup(await act<Setup>('setup_test', { name: value.name }))
   })
 
-  const invalid = !value.name ? 'Enter a name' : !value.loginUrl ? 'Enter the login URL' : schemaError(schema, value)
+  const site = sites.find((s) => s.name === value.site)
+  const invalid = !value.name ? 'Enter a name' : !site ? 'Pick a site' : schemaError(schema, value)
   const working = busy || !!setup?.busy
   const stage = stageOf(setup)
   // the browser is picked below, so the form's own list would only confuse
   const formSchema = { ...schema, properties: Object.fromEntries(Object.entries<any>(schema.properties).filter(([k]) => k !== 'profiles')) }
-  let host = ''; try { host = new URL(value.loginUrl).hostname } catch { /* not typed yet */ }
+  let host = ''; try { host = new URL(site?.url).hostname } catch { /* not picked yet */ }
 
   // a click beside the dialog closes it too: don't lose a half-finished setup to one
   const close = () => { if ((!setup && JSON.stringify(value) === JSON.stringify(initial)) || setup?.phase === 'ready' || window.confirm('Close the setup? Saved details are kept, but the login is not ready for agents until all steps are done.')) onClose() }
@@ -83,9 +84,10 @@ function Wizard({ schema, initial, profiles, onClose, reload }: { schema: any; i
     </div>
     {error && <Alert kind="err">{error}</Alert>}
 
+    {!sites.length && <Alert kind="err">There are no sites yet. Close this and add one under Sites first.</Alert>}
     <details open={form} onToggle={(e) => setForm((e.target as HTMLDetailsElement).open)} style={{ marginBottom: 12 }}>
       <summary style={{ cursor: 'pointer', marginBottom: 8 }}><strong>Credential and instructions</strong></summary>
-      <SchemaForm schema={formSchema} value={value} onChange={setValue} />
+      <SchemaForm schema={formSchema} value={value} onChange={setValue} options={{ sites }} />
     </details>
 
     <div className="card sub">
@@ -143,16 +145,17 @@ const Signs = ({ loggedIn, loggedOut }: { loggedIn: string | null; loggedOut: st
 </details>
 
 function SetupButton({ reload }: { reload: () => Promise<void> }) {
-  const [w, setW] = useState<{ schema: any; profiles: string[] }>()
+  const [w, setW] = useState<{ schema: any; profiles: string[]; sites: any[] }>()
   const { run, error } = useAction()
   const start = () => run(async () => {
     const [ps, o] = await Promise.all([api<PluginMeta[]>('/plugins'), act<Overview>('overview')])
-    setW({ schema: ps.find((p) => p.id === 'login')!.globalConfigSchema.properties.credentials.items, profiles: o.profiles })
+    const p = ps.find((x) => x.id === 'login')!
+    setW({ schema: p.globalConfigSchema.properties.credentials.items, profiles: o.profiles, sites: p.globalConfig?.sites ?? [] })
   })
   return <>
     {error && <span className="small err">{error}</span>}
     <button className="primary" onClick={() => void start()}>Set up login…</button>
-    {w && <Wizard schema={w.schema} profiles={w.profiles} initial={defaultsFor(w.schema)} onClose={() => { setW(undefined); void reload() }} reload={reload} />}
+    {w && <Wizard schema={w.schema} profiles={w.profiles} sites={w.sites} initial={defaultsFor(w.schema)} onClose={() => { setW(undefined); void reload() }} reload={reload} />}
   </>
 }
 
@@ -161,7 +164,7 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
   const [editing, setEditing] = useState<any>()
   const [ai, setAi] = useState<string>()
   const [settings, setSettings] = useState<any>() // the AI settings being edited
-  const { credentials: _, ...aiFields } = plugin.globalConfigSchema.properties, aiSchema = { type: 'object', properties: aiFields }
+  const { sites: _s, credentials: _c, ...aiFields } = plugin.globalConfigSchema.properties, aiSchema = { type: 'object', properties: aiFields }
   const { run, error, busy } = useAction()
   const load = useCallback(() => act<Overview>('overview').then(setO).catch(() => {}), [])
   useEffect(() => { void load(); const t = setInterval(() => void load(), 5000); return () => clearInterval(t) }, [load])
@@ -201,7 +204,7 @@ function Page({ plugin, reload }: { plugin: PluginMeta; reload: () => Promise<vo
       </div>
       {error && <Alert kind="err">{error}</Alert>}
     </Modal>}
-    {editing && <Wizard schema={plugin.globalConfigSchema.properties.credentials.items} profiles={o.profiles} initial={editing} onClose={() => { setEditing(undefined); void load(); void reload() }} reload={reload} />}
+    {editing && <Wizard schema={plugin.globalConfigSchema.properties.credentials.items} profiles={o.profiles} sites={plugin.globalConfig?.sites ?? []} initial={editing} onClose={() => { setEditing(undefined); void load(); void reload() }} reload={reload} />}
   </>
 }
 

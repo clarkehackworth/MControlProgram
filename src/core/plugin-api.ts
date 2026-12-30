@@ -119,6 +119,8 @@ export interface PluginHost {
   secrets: { encrypt(plain: string): string; decrypt(blob: string): string };
   /** Current decrypted plugin-wide config, defaults applied. Read at use time: it changes when the admin saves. */
   config(): Record<string, any>;
+  /** Store the plugin-wide config (plaintext in, encrypted at rest) without reloading instances: for converting an old config in `init`. */
+  saveConfig(next: Record<string, any>): void;
   /** Absolute URL that runs this plugin's `callback` global action with the query params (OAuth redirects). */
   callbackUrl(): string;
   /** Live view of MControlProgram-wide defaults. */
