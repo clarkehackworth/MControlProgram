@@ -38,17 +38,43 @@ export const setAi = (f: () => AskAi) => { makeAi = f; };
 
 // ---------- credentials ----------
 
-const credentials = (): Credential[] => host.config().credentials ?? [];
-function credential(name: string): Credential {
+interface Site { name: string; url: string; hosts?: string[] }
+type Stored = Omit<Credential, 'loginUrl' | 'hosts'> & { site?: string };
+/** The stored credentials with their site's address filled in ('' if the site is gone). */
+function credentials(): (Credential & { site?: string })[] {
+  const { sites = [], credentials: list = [] } = host.config() as { sites?: Site[]; credentials?: Stored[] };
+  return list.map((c) => { const s = sites.find((x) => x.name === c.site); return { ...c, loginUrl: s?.url ?? '', hosts: s?.hosts ?? [] }; });
+}
+/** Before 0.5 each credential held its own login URL and hosts: turn those into sites. Undefined if there is nothing to do. */
+export function toSites(cfg: Record<string, any>): Record<string, any> | undefined {
+  if (!cfg.credentials?.some((c: any) => 'loginUrl' in c)) return undefined;
+  const sites: Site[] = [...(cfg.sites ?? [])];
+  // same address but other hosts = another site: sharing one would let a secret go to more hosts than before
+  const same = (s: Site, url: string, hosts: string[]) => s.url === url && JSON.stringify([...(s.hosts ?? [])].sort()) === JSON.stringify([...hosts].sort());
+  const credentials = cfg.credentials.map(({ loginUrl, hosts = [], ...c }: any) => {
+    if (c.site || !loginUrl) return c;
+    let site = sites.find((s) => same(s, loginUrl, hosts));
+    if (!site) {
+      const base = URL.canParse(loginUrl) ? new URL(loginUrl).host : c.name;
+      let name = base;
+      for (let i = 2; sites.some((s) => s.name === name); i++) name = `${base} (${i})`;
+      sites.push(site = { name, url: loginUrl, hosts });
+    }
+    return { ...c, site: site.name };
+  });
+  return { ...cfg, sites, credentials };
+}
+function credential(name: string) {
   const c = credentials().find((x) => x.name === name);
   if (!c) throw new Error(`unknown credential "${name}"`);
   return c;
 }
 /** Problems that would make every run fail, in words the admin can act on. */
-function validate(c: Credential) {
+function validate(c: Credential & { site?: string }) {
   if (!NAME.test(c.name)) throw new Error('the name may only contain letters, digits, _ and -');
-  let u: URL; try { u = new URL(c.loginUrl); } catch { throw new Error('the login URL is not a valid address'); }
-  if (!/^https?:$/.test(u.protocol)) throw new Error('the login URL must start with https:// or http://');
+  if (!c.loginUrl) throw new Error(c.site ? `the site "${c.site}" does not exist or has no URL` : 'pick a site for this credential');
+  let u: URL; try { u = new URL(c.loginUrl); } catch { throw new Error('the site\'s URL is not a valid address'); }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('the site\'s URL must start with https:// or http://');
   if (c.kind === 'password' && !c.password) throw new Error('no password is stored');
   if (c.kind === 'password' && c.mfa === 'totp') parseTotp(c.totpSecret ?? '');
   if (c.kind === 'cookie') parseCookies(c.cookies ?? '');
@@ -66,7 +92,7 @@ const stateKey = (name: string, profile: string) => `state.${name}.${profile}`;
 const lastState = (c: Credential, profile: string) => readKv<CheckResult>(stateKey(c.name, profile));
 const saveState = (c: Credential, profile: string, r: CheckResult) => host.kv.set(stateKey(c.name, profile), JSON.stringify(r));
 
-const metadata = (c: Credential) => ({ credential: c.name, username: c.username ?? '', accountType: c.accountType ?? '', description: c.description ?? '', type: c.kind, fqdn: new URL(c.loginUrl).hostname, loginUrl: c.loginUrl, hosts: allowedHosts(c), hasMfa: c.kind === 'password' && c.mfa === 'totp', mfaType: c.kind === 'password' && c.mfa === 'totp' ? 'totp' : 'none' });
+const metadata = (c: Credential & { site?: string }) => ({ credential: c.name, site: c.site ?? '', username: c.username ?? '', accountType: c.accountType ?? '', description: c.description ?? '', type: c.kind, ...(URL.canParse(c.loginUrl) ? { fqdn: new URL(c.loginUrl).hostname, loginUrl: c.loginUrl, hosts: allowedHosts(c) } : {}), hasMfa: c.kind === 'password' && c.mfa === 'totp', mfaType: c.kind === 'password' && c.mfa === 'totp' ? 'totp' : 'none' });
 
 // ---------- runs asked for by agents ----------
 
@@ -293,16 +319,24 @@ const setupActions: Record<string, Action> = {
 // ---------- config ----------
 
 const only = (...kinds: string[]) => ({ 'x-show-if': { kind: kinds } });
+const siteSchema = {
+  type: 'object',
+  required: ['name', 'url'],
+  properties: {
+    name: { type: 'string', title: 'Name', description: 'Shown to agents, e.g. GitHub' },
+    url: { type: 'string', title: 'URL', description: 'The page to log in on.', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
+    hosts: { type: 'array', title: 'Other allowed hosts', description: 'Secrets are only ever entered on the URL\'s host and these, e.g. login.microsoftonline.com or *.okta.com for single sign-on.', items: { type: 'string', pattern: '^(\\*\\.)?[A-Za-z0-9.-]+$', 'x-pattern-hint': 'a host name, no https://' }, default: [] },
+  },
+};
 const credentialSchema = {
   type: 'object',
-  required: ['name', 'loginUrl'],
+  required: ['name', 'site'],
   properties: {
     name: { type: 'string', title: 'Name', description: 'What agents call it, e.g. github-bot', pattern: NAME.source, 'x-pattern-hint': 'letters, digits, _ and -' },
     description: { type: 'string', title: 'Description', description: 'Shown to agents', 'x-no-column': true },
     accountType: { type: 'string', title: 'Account type', description: 'Shown to agents, e.g. admin, read-only, test user' },
     profiles: { type: 'array', title: 'Browsers', description: 'BrowserPaw profiles this credential may be used in.', items: { type: 'string', 'x-options-from': 'browserpaw:profiles' }, default: [] },
-    loginUrl: { type: 'string', title: 'Login URL', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
-    hosts: { type: 'array', title: 'Other allowed hosts', description: 'Secrets are only ever entered on the login URL\'s host and these, e.g. login.microsoftonline.com or *.okta.com for single sign-on.', items: { type: 'string', pattern: '^(\\*\\.)?[A-Za-z0-9.-]+$', 'x-pattern-hint': 'a host name, no https://' }, default: [] },
+    site: { type: 'string', title: 'Site', description: 'One of the sites defined on the BrowserPaw Login page.', 'x-options-from': 'sites' },
     kind: { type: 'string', title: 'Credential type', enum: ['password', 'cookie', 'bearer'], default: 'password', description: 'password: the AI fills in the login form. cookie: the cookies of an existing session are set. bearer: the browser sends a token to the site, or puts it in the site\'s localStorage.' },
     username: { type: 'string', title: 'Username', description: 'Shown to agents and used to recognise the account' },
     password: { type: 'string', title: 'Password', format: 'password', 'x-secret': true, ...only('password') },
@@ -321,18 +355,19 @@ const credentialSchema = {
 const plugin: MControlProgramPlugin = {
   id: 'login',
   name: 'BrowserPaw Login',
-  version: '0.4.0',
+  version: '0.5.0',
   navOrder: 41,
   description: 'Website logins for BrowserPaw profiles. An AI service logs the browser in and out and tells whether a user is logged in; agents can ask for that but never see the credentials, and can\'t touch the browser meanwhile.',
   dependencies: { browserpaw: '^0.7.0' },
-  init(h) { host = h; },
+  init(h) { host = h; const converted = toSites(h.config()); if (converted) h.saveConfig(converted); },
   globalConfigSchema: { type: 'object', properties: {
+    sites: { type: 'array', title: 'Sites', description: 'The websites credentials are for. Changing the URL or hosts of a site means setting up its credentials again.', items: siteSchema, default: [], 'x-referenced-by': { inventory: 'credentials', field: 'site', title: 'Credentials' } },
     credentials: { type: 'array', title: 'Credentials', items: credentialSchema, default: [] },
     aiUrl: { type: 'string', title: 'AI service URL', description: 'OpenAI-style API base, e.g. https://api.openai.com/v1 or http://litellm.lan:4000/v1. Used to log in and to tell whether a user is logged in. It is sent the text and addresses of the pages involved, never passwords, codes, tokens or cookies.', pattern: '^https?://\\S+$', 'x-pattern-hint': 'an http(s) URL' },
     aiKey: { type: 'string', title: 'AI service API key', format: 'password', 'x-secret': true },
     aiModel: { type: 'string', title: 'AI model', description: 'Model name as the service knows it' },
   } },
-  defaultGlobalConfig: { credentials: [] },
+  defaultGlobalConfig: { sites: [], credentials: [] },
   globalActions: setupActions,
   onRenamed(key, from, to) {
     if (key !== 'credentials') return;
@@ -377,7 +412,7 @@ const plugin: MControlProgramPlugin = {
     };
     return {
       tools: [
-        { name: 'list', description: 'List the website logins you can use: username, account type, description, site (FQDN), whether it has MFA, the browser profiles it works in and the last known state there. No passwords or tokens.', annotations: { readOnlyHint: true },
+        { name: 'list', description: 'List the website logins you can use: username, account type, description, site (name and FQDN), whether it has MFA, the browser profiles it works in and the last known state there. No passwords or tokens.', annotations: { readOnlyHint: true },
           handler: () => text(JSON.stringify(mine().map((c) => ({ ...metadata(c), ready: !!signsOf(c), profiles: profilesFor(c).map((p) => { const st = lastState(c, p); return { profile: p, lastState: st?.state ?? 'unknown', ...(st ? { lastCheckedAt: new Date(st.at).toISOString() } : {}) }; }) })), null, 2)) },
         { name: 'status', description: 'Is this user logged in to the site, in this browser? Loads the site and looks. If the tab login gave you is still on the site, that tab is used and then returned to the page it was on, unless the user is logged out; what you typed there but did not save is lost. state: in, out, other (a different user) or unknown. A result under a minute old is reused unless fresh is true.', annotations: { readOnlyHint: true },
           inputSchema: { ...target, fresh: z.boolean().optional().describe('Check again even if the last check is recent') }, handler: doing('check') },

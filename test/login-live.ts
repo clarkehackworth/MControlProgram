@@ -34,11 +34,11 @@ const bpConfig = { ...bp.defaultGlobalConfig, hosts: [{ name: 'here', native: tr
   profiles: [{ name: 'a', host: 'here', headless: true, extraArgs: "--host-resolver-rules='MAP *.test 127.0.0.1'" }] };
 pluginConfig.savePlain('browserpaw', bpConfig);
 const common = { profiles: ['a'], username: 'bob' };
-const save = (hints = '') => pluginConfig.savePlain('login', { aiUrl: env.LOGIN_AI_URL, aiKey: env.LOGIN_AI_KEY, aiModel: env.LOGIN_AI_MODEL, credentials: [
-  { ...common, name: 'bob', kind: 'password', loginUrl: `${base}/login`, password: PASSWORD, mfa: 'totp', totpSecret: SEED, loginHints: hints },
-  { ...common, name: 'cookie', kind: 'cookie', loginUrl: `${base}/login`, cookies: 'sid=cookiesession1' },
-  { ...common, name: 'token', kind: 'bearer', loginUrl: `${base}/token`, token: 'tok-12345678', tokenIn: 'localStorage', tokenKey: 'jwt' },
-  { ...common, name: 'header', kind: 'bearer', loginUrl: `${base}/api`, token: 'tok-12345678' } ] });
+const save = (hints = '') => pluginConfig.savePlain('login', { aiUrl: env.LOGIN_AI_URL, aiKey: env.LOGIN_AI_KEY, aiModel: env.LOGIN_AI_MODEL, sites: ['login', 'token', 'api'].map((name) => ({ name, url: `${base}/${name}` })), credentials: [
+  { ...common, name: 'bob', kind: 'password', site: 'login', password: PASSWORD, mfa: 'totp', totpSecret: SEED, loginHints: hints },
+  { ...common, name: 'cookie', kind: 'cookie', site: 'login', cookies: 'sid=cookiesession1' },
+  { ...common, name: 'token', kind: 'bearer', site: 'token', token: 'tok-12345678', tokenIn: 'localStorage', tokenKey: 'jwt' },
+  { ...common, name: 'header', kind: 'bearer', site: 'api', token: 'tok-12345678' } ] });
 save();
 const on = (p: any, id: string, body: any) => p.globalActions[id].run(body, { config: pluginConfig.decrypted(p.id), log, dep: depResolver(p), setConfig: async () => {} });
 const part = (p: string) => !env.PART || env.PART === p;
