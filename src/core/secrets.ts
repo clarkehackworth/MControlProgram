@@ -45,6 +45,7 @@ export function redactSecrets(cfg: unknown, schema: ConfigSchema) {
  * Merge a UI submission into the stored config: anywhere the UI left the placeholder,
  * keep the stored (encrypted) value. Array items are matched by `name` when they have one
  * (so removing or reordering a host never hands its key to a neighbour), else by index.
+ * A new item with `cloneOf: <name>` takes them from that item; the marker itself is not stored.
  */
 export function mergeSecrets(incoming: unknown, stored: unknown, schema: ConfigSchema): unknown {
   const m = (inc: unknown, st: unknown, sch: ConfigSchema | undefined): unknown => {
@@ -60,7 +61,11 @@ export function mergeSecrets(incoming: unknown, stored: unknown, schema: ConfigS
     }
     if (sch.type === 'array' && Array.isArray(inc)) {
       const sa = Array.isArray(st) ? st : [];
-      return inc.map((v, i) => m(v, v && typeof v === 'object' && 'name' in v ? sa.find((s: any) => s?.name === (v as any).name) : sa[i], sch.items));
+      return inc.map((v, i) => {
+        if (!v || typeof v !== 'object' || !('name' in v)) return m(v, sa[i], sch.items);
+        const { cloneOf, ...item } = v as Record<string, unknown>, named = (n: unknown) => sa.find((s: any) => s?.name === n);
+        return m(item, named(item.name) ?? (cloneOf ? named(cloneOf) : undefined), sch.items);
+      });
     }
     return inc;
   };

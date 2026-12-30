@@ -71,6 +71,13 @@ function ServerToggles({ item, users, reload }: { item: string; users: ReturnTyp
   })}</div>
 }
 
+/** bob → bob-copy, bob-copy2, … */
+function copyName(name: string, items: any[]) {
+  let n = `${name}-copy`
+  for (let i = 2; items.some((x) => x.name === n); i++) n = `${name}-copy${i}`
+  return n
+}
+
 function Inventory({ p, k, servers, reload, options, ui, selected, onSelect }: { p: PluginMeta; k: string; servers: Server[]; reload: () => Promise<void>; options: Record<string, any>; ui: InventoryUi; selected?: string; onSelect?: (name: string) => void }) {
   const schema = p.globalConfigSchema.properties[k]
   const items: any[] = p.globalConfig?.[k] ?? []
@@ -90,6 +97,7 @@ function Inventory({ p, k, servers, reload, options, ui, selected, onSelect }: {
   const [out, setOut] = useState<any>()
   const [running, setRunning] = useState<string>() // the row action in progress
   const { run, error, busy } = useAction()
+  const invalid = editing && (schemaError(schema.items, editing.value) ?? (editing.index < 0 && items.some((x) => x.name === editing.value.name) ? `"${editing.value.name}" already exists` : undefined))
   const save = (next: any[]) => api(`/plugins/${p.id}/config`, { method: 'PUT', body: { ...p.globalConfig, [k]: next } })
   return (
     <div className="card">
@@ -117,6 +125,7 @@ function Inventory({ p, k, servers, reload, options, ui, selected, onSelect }: {
                   onClick={() => { setRunning(`${a.key}\0${it.name}`); void run(async () => { const r = await api<{ result: any }>(`/plugins/${p.id}/actions/${a.key}`, { method: 'POST', body: { name: it.name } }); setOut({ action: `${a.title} — ${it.name}`, ...r.result }); await reload() /* actions may save config (e.g. a scan) */ }).finally(() => setRunning(undefined)) }}>{running === `${a.key}\0${it.name}` ? `${a.title}…` : a.title}</button>)}
                 {fk.field && <button className="sm" onClick={() => setPairing(it.name)}>Pair server</button>}
                 <button className="sm" onClick={() => setEditing({ index: i, value: it })}>Edit</button>
+                {ui.clone && <button className="sm" onClick={() => setEditing({ index: -1, value: { ...it, name: copyName(it.name, items), cloneOf: it.name } })}>Clone</button>}
                 <button className="sm danger" disabled={busy} onClick={() => { if (ui.Delete?.when(it)) setDeleting(it); else if (window.confirm(`Delete "${it.name}"?${refs(it.name).length ? ` It is used by ${ref!.inventory}: ${refs(it.name).join(', ')}, which will stop working.` : ''}`)) void run(async () => { await save(items.filter((_, j) => j !== i)); await reload() }) }}>Delete</button>
               </div></td>
             </tr>
@@ -126,13 +135,13 @@ function Inventory({ p, k, servers, reload, options, ui, selected, onSelect }: {
       </table>
       {out?.authorizeUrl && <Alert kind="ok">Open <a href={out.authorizeUrl} target="_blank" rel="noreferrer">the authorization page</a>, approve, then run the action again.</Alert>}
       {out && <div style={{ marginTop: 12 }}><div className="row between"><strong className="small">{out.action}</strong><button className="sm" onClick={() => setOut(undefined)}>Clear</button></div><Json value={out} /></div>}
-      {editing && <Modal title={editing.index < 0 ? `Add to ${schema.title ?? k}` : `Edit ${editing.value.name}`} onClose={() => setEditing(undefined)}>
+      {editing && <Modal title={editing.index < 0 ? (editing.value.cloneOf ? `Clone ${editing.value.cloneOf}` : `Add to ${schema.title ?? k}`) : `Edit ${editing.value.name}`} onClose={() => setEditing(undefined)}>
         <p className="muted small">Shared by every <code>{p.id}</code> instance on every server. Saving restarts those instances. Secrets show as •••••••• — leave them to keep the stored value.</p>
         <SchemaForm schema={schema.items} value={editing.value} onChange={(v) => setEditing({ ...editing, value: v })} options={options} />
         {ui.EditExtra && editing.index >= 0 && <ui.EditExtra item={editing.value} />}
         <div className="row between" style={{ marginTop: 12 }}>
           <button onClick={() => setEditing(undefined)}>Cancel</button>
-          <button className="primary" title={schemaError(schema.items, editing.value)} disabled={busy || !editing.value.name || !!schemaError(schema.items, editing.value)} onClick={() => run(async () => {
+          <button className="primary" title={invalid} disabled={busy || !editing.value.name || !!invalid} onClick={() => run(async () => {
             await save(editing.index < 0 ? [...items, editing.value] : items.map((x, j) => (j === editing.index ? editing.value : x)))
             setEditing(undefined); await reload()
           })}>Save</button>

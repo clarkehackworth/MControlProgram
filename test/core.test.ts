@@ -120,6 +120,14 @@ test('ssh plugin: command policy and sftp root confinement', async () => {
   await inst.stop();
 });
 
+test('mergeSecrets: a clone takes the secrets of the item it copies, unless changed', () => {
+  const schema = { type: 'object', properties: { creds: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, password: { type: 'string', 'x-secret': true }, totp: { type: 'string', 'x-secret': true } } } } } } as any;
+  const stored = { creds: [{ name: 'a', password: 'PA', totp: 'TA' }] }, item = stored.creds[0]!;
+  const save = (c: any) => (mergeSecrets({ creds: [{ ...item, password: REDACTED, totp: REDACTED }, c] }, stored, schema) as any).creds;
+  assert.deepEqual(save({ name: 'a-copy', cloneOf: 'a', password: REDACTED, totp: 'NEW' }), [item, { name: 'a-copy', password: 'PA', totp: 'NEW' }]);
+  assert.deepEqual(save({ name: 'x', cloneOf: 'gone', password: REDACTED, totp: '' })[1], { name: 'x', password: '', totp: '' }, 'the placeholder is never stored');
+});
+
 test('mergeSecrets matches array items by name, not index', () => {
   const schema = { type: 'object', properties: { hosts: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, privateKey: { type: 'string', 'x-secret': true } } } } } };
   const stored = encryptSecrets({ hosts: [{ name: 'a', privateKey: 'KEY-A' }, { name: 'b', privateKey: 'KEY-B' }] }, schema) as any;
