@@ -355,7 +355,7 @@ const credentialSchema = {
 const plugin: MControlProgramPlugin = {
   id: 'login',
   name: 'BrowserPaw Login',
-  version: '0.5.0',
+  version: '0.6.0',
   navOrder: 41,
   description: 'Website logins for BrowserPaw profiles. An AI service logs the browser in and out and tells whether a user is logged in; agents can ask for that but never see the credentials, and can\'t touch the browser meanwhile.',
   dependencies: { browserpaw: '^0.7.0' },
@@ -390,6 +390,13 @@ const plugin: MControlProgramPlugin = {
     if (!names.length) return { tools: [] };
     // Read per call: setups finish, and profiles come and go, without reloading this instance.
     const mine = () => credentials().filter((c) => names.includes(c.name));
+    const siteNames = () => [...new Set(mine().map((c) => c.site ?? ''))].filter(Boolean);
+    const onSite = (site?: string) => {
+      if (!site) return mine();
+      const found = mine().filter((c) => c.site?.toLowerCase() === site.toLowerCase());
+      if (!found.length) throw new Error(`no credentials for site "${site}" here; one of: ${siteNames().join(', ') || '(none)'}`);
+      return found;
+    };
     const profilesFor = (c: Credential) => { const here = bp().exposedOn(ctx.serverId); return (c.profiles ?? []).filter((p) => here.includes(p)); };
     const pick = (a: { credential: string; profile?: string }) => {
       const c = mine().find((x) => x.name === a.credential);
@@ -412,8 +419,11 @@ const plugin: MControlProgramPlugin = {
     };
     return {
       tools: [
-        { name: 'list', description: 'List the website logins you can use: username, account type, description, site (name and FQDN), whether it has MFA, the browser profiles it works in and the last known state there. No passwords or tokens.', annotations: { readOnlyHint: true },
-          handler: () => text(JSON.stringify(mine().map((c) => ({ ...metadata(c), ready: !!signsOf(c), profiles: profilesFor(c).map((p) => { const st = lastState(c, p); return { profile: p, lastState: st?.state ?? 'unknown', ...(st ? { lastCheckedAt: new Date(st.at).toISOString() } : {}) }; }) })), null, 2)) },
+        { name: 'list', description: 'List the website logins you can use, all or those of one site: username, account type, description, site (name and FQDN), whether it has MFA, the browser profiles it works in and the last known state there. No passwords or tokens.', annotations: { readOnlyHint: true },
+          inputSchema: { site: z.string().optional().describe('Only the logins of this site (a name from the sites tool)') },
+          handler: (a) => { try { return text(JSON.stringify(onSite(a.site).map((c) => ({ ...metadata(c), ready: !!signsOf(c), profiles: profilesFor(c).map((p) => { const st = lastState(c, p); return { profile: p, lastState: st?.state ?? 'unknown', ...(st ? { lastCheckedAt: new Date(st.at).toISOString() } : {}) }; }) })), null, 2)); } catch (e) { return errorResult(e); } } },
+        { name: 'sites', description: 'List the sites you have logins for: name, FQDN, login URL and the names of the credentials. Call the list tool with a site for the details of its credentials.', annotations: { readOnlyHint: true },
+          handler: () => text(JSON.stringify(siteNames().map((site) => { const cs = onSite(site), { fqdn, loginUrl } = metadata(cs[0]!); return { site, fqdn, loginUrl, credentials: cs.map((c) => c.name) }; }), null, 2)) },
         { name: 'status', description: 'Is this user logged in to the site, in this browser? Loads the site and looks. If the tab login gave you is still on the site, that tab is used and then returned to the page it was on, unless the user is logged out; what you typed there but did not save is lost. state: in, out, other (a different user) or unknown. A result under a minute old is reused unless fresh is true.', annotations: { readOnlyHint: true },
           inputSchema: { ...target, fresh: z.boolean().optional().describe('Check again even if the last check is recent') }, handler: doing('check') },
         { name: 'login', description: 'Log this user in to the site in a browser profile, including MFA. Does nothing if already logged in. Leaves the site open in a tab for you (the one you already had for it, if still open) and returns its tabId. Can take a few minutes: if it answers inProgress, call it again with the same arguments for the result. Your browser tools for the profile are refused until it is done.', annotations: { destructiveHint: false, idempotentHint: true },
@@ -422,7 +432,7 @@ const plugin: MControlProgramPlugin = {
           inputSchema: target, handler: doing('logout') },
       ],
       instructions: `Website logins (BrowserPaw Login):
-- When a site in a BrowserPaw profile needs a login, call {prefix}_list to see whether there is a credential for it, then {prefix}_login. Never ask the user for a password, and don't type credentials yourself. It returns a tab with the site open and logged in: go on in that one instead of opening another.
+- When a site in a BrowserPaw profile needs a login, call {prefix}_sites to see whether you have credentials for it, {prefix}_list with that site to choose one, then {prefix}_login. Never ask the user for a password, and don't type credentials yourself. It returns a tab with the site open and logged in: go on in that one instead of opening another.
 - {prefix}_status tells whether the user is logged in. While a login, logout or check runs, browser tools for that profile are refused; wait and try again.
 - If a login fails, tell the user what it said. Don't retry over and over: sites lock accounts.`,
       status: () => ({ credentials: mine().map((c) => ({ name: c.name, ready: !!signsOf(c) })) }),

@@ -165,7 +165,7 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const c: any = cred();
   const bp = { profileNames: () => ['p', 'q'], exposedOn: (s: string) => (s === 's' ? ['p'] : []), ai: () => ({ url: 'u', key: '', model: 'm' }),
     acquire: async (_p: string, label: string) => { if (held) throw new Error(`busy: ${held}`); held = label; labels.push(label); return { call: async (t: string, a: any) => { if (delay) await sleep(delay); return site.call(t, a); }, relabel() {}, authHeader: site.authHeader, openFor: site.openFor, release: async () => { held = undefined; } }; } };
-  plugin.init!({ ...makeHost(plugin), config: () => { const { loginUrl: url, hosts, ...rest } = c; return { sites: [{ name: 'Site', url, hosts }], credentials: c.gone ? [{ ...rest, site: 'nope' }] : [{ ...rest, site: 'Site' }] }; }, dep: () => bp as any });
+  plugin.init!({ ...makeHost(plugin), config: () => { const { loginUrl: url, hosts, ...rest } = c; return { sites: [{ name: 'Site', url, hosts }, { name: 'Hidden', url, hosts }], credentials: c.gone ? [{ ...rest, site: 'nope' }] : [{ ...rest, site: 'Site' }, { ...rest, name: 'secret-one', site: 'Hidden' }] }; }, dep: () => bp as any });
   login.setAi(() => ai.ask); login.tuning.settleMs = 1;
   const act = async (k: string) => { await (plugin.globalActions as any)[k].run({ name: 'bob', profile: 'p' }, { log: quiet }); for (;;) { const v: any = await (plugin.globalActions as any).setup_state.run({ name: 'bob' }); if (!v.busy) return v; await sleep(5); } };
   // a fresh seed per login, or each would wait for the next 30 s code
@@ -192,6 +192,9 @@ test('plugin: setup, then list / status / login / logout; one run is shared and 
   const row = (await (async () => JSON.parse((await inst.tools[0].handler({}, {})).content[0].text))())[0];
   assert.deepEqual([row.username, row.fqdn, row.hasMfa, row.mfaType, row.ready, row.profiles[0].lastState], ['bob', 'site.test', true, 'totp', true, 'in']);
   for (const s of [PASSWORD, c.totpSecret]) assert.ok(!JSON.stringify(row).includes(s));
+  const query = async (tool: string, args = {}) => { const r = await inst.tools.find((t: any) => t.name === tool).handler(args, {}); return r.isError ? r.content[0].text : JSON.parse(r.content[0].text); };
+  assert.deepEqual(await query('sites'), [{ site: 'Site', fqdn: 'site.test', loginUrl: 'https://site.test/login', credentials: ['bob'] }], 'only what this server exposes');
+  assert.deepEqual((await query('list', { site: 'site' })).map((x: any) => x.credential), ['bob']); assert.match(await query('list', { site: 'Hidden' }), /no credentials for site "Hidden" here; one of: Site$/);
   assert.equal((await use('status')).cached, true);
   assert.deepEqual([(await use('status', { fresh: true })).state, held], ['in', undefined]);
   const already = await use('login'); assert.match(already.message, /already logged in/);
